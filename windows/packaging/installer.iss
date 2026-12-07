@@ -4,11 +4,11 @@
 ;   iscc /DMyAppVersion=1.0.0 installer.iss
 ;   产出：Output\CreatorRoundtable_1.0.0_windows_x64.exe
 ;
+; 默认仅在目标机器未安装 WebView2 Runtime 时，通过微软官方引导程序按需在线安装（安装包体积显著减小）。
+; 如需离线捆绑，可额外传入：/DMyWebView2Installer=<MicrosoftEdgeWebView2RuntimeInstallerX64.exe 路径>
+;
 ; 默认从 ..\..\build\windows\x64\runner\Release 取 flutter build windows --release 的产物。
 ; 可用 /DMySourceDir=<目录> 覆盖产物路径。
-;
-; 版本号默认自动从已构建的 CreatorRoundtable.exe 读取（含构建号，如 1.0.0.2），GUI 点 Compile
-; 也能拿到真实版本；如需自定义版本字符串：iscc /DMyAppVersion=1.0.0 installer.iss
 
 #ifndef MySourceDir
   #define MySourceDir AddBackslash(ExtractFileDir(ExtractFileDir(RemoveBackslash(SourcePath)))) + "build\windows\x64\runner\Release"
@@ -31,14 +31,13 @@
   #error 缺少文件预览组件，请重新运行 flutter build windows --release
 #endif
 
-#ifndef MyWebView2Installer
-  #define MyWebView2Installer "..\..\build\windows-dependencies\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
-#endif
-#if !FileExists(MyWebView2Installer)
-  #error 缺少 WebView2 离线安装器，请提供可用的 MicrosoftEdgeWebView2RuntimeInstallerX64.exe（或用 /DMyWebView2Installer=<路径> 指定）
+#ifdef MyWebView2Installer
+  #if !FileExists(MyWebView2Installer)
+    #error 找不到指定的 WebView2 离线安装器：{#MyWebView2Installer}
+  #endif
 #endif
 
-#define MyAppFileVersion GetFileVersion(MyAppExeFull)
+#define MyAppFileVersion GetVersionNumbersString(MyAppExeFull)
 #ifndef MyAppVersion
   #define MyAppVersion MyAppFileVersion
 #endif
@@ -68,7 +67,7 @@ CloseApplications=yes
 RestartApplications=yes
 SetupLogging=yes
 ; 把版本号写进生成的 setup.exe 文件属性（资源管理器 → 属性 → 详细信息 → 文件版本）。
-; VersionInfoVersion 需为数字版本（如 1.0.0.2）；由 CreatorRoundtable.exe 的 GetFileVersion 提供。
+; VersionInfoVersion 需为数字版本（如 1.0.0.2）；由 CreatorRoundtable.exe 的 GetVersionNumbersString 提供。
 VersionInfoVersion={#MyAppFileVersion}
 VersionInfoProductVersion={#MyAppVersion}
 VersionInfoProductName={#MyAppName}
@@ -85,7 +84,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#ifdef MyWebView2Installer
 Source: "{#MyWebView2Installer}"; DestDir: "{tmp}"; DestName: "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: dontcopy
+#endif
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -110,12 +111,26 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
+  InstallerPath: String;
 begin
   Result := '';
   if HasWebView2 then Exit;
+
+#ifdef MyWebView2Installer
   ExtractTemporaryFile('MicrosoftEdgeWebView2RuntimeInstallerX64.exe');
-  if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebView2RuntimeInstallerX64.exe'),
-      '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+  InstallerPath := ExpandConstant('{tmp}\MicrosoftEdgeWebView2RuntimeInstallerX64.exe');
+#else
+  try
+    DownloadTemporaryFile('https://go.microsoft.com/fwlink/p/?LinkId=2124703',
+      'MicrosoftEdgeWebView2Setup.exe', '', nil);
+  except
+    Result := '当前系统未安装 Microsoft Edge WebView2 Runtime，且下载官方安装程序失败，请检查网络后重试。';
+    Exit;
+  end;
+  InstallerPath := ExpandConstant('{tmp}\MicrosoftEdgeWebView2Setup.exe');
+#endif
+
+  if not Exec(InstallerPath, '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
     Result := '无法启动 Microsoft Edge WebView2 安装程序，请重试。'
   else if (ExitCode <> 0) and (ExitCode <> 3010) then
     Result := 'Microsoft Edge WebView2 安装失败（' + IntToStr(ExitCode) + '），请重试。'

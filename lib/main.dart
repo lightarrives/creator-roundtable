@@ -6,6 +6,6 @@ import 'window/window_controller.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await WindowController.instance.init(hasToken: true);
+  await WindowController.instance.init();
   runApp(const ProviderScope(child: RoundtableApp()));
 }

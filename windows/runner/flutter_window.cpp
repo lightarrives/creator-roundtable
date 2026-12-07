@@ -5,14 +5,6 @@
 
 #include "flutter/generated_plugin_registrant.h"
 
-#ifdef HAVE_DINGRTC
-#include "dingrtc_bridge.h"  // F16 RTC: only compiled when CMake finds DingRTC Windows SDK
-#endif
-
-#ifdef HAVE_WINSPARKLE
-#include "winsparkle_bridge.h"  // F18 Update: only compiled when CMake finds WinSparkle SDK
-#endif
-
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
@@ -39,14 +31,6 @@ bool FlutterWindow::OnCreate() {
   local_agent_lifecycle_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "nexwork/local_agent_lifecycle",
       &flutter::StandardMethodCodec::GetInstance());
-#ifdef HAVE_DINGRTC
-  // F16 RTC: register easyo/rtc/methods + easyo/rtc/events (SDK available only).
-  DingRtcBridgeRegister(flutter_controller_->engine());
-#endif
-#ifdef HAVE_WINSPARKLE
-  // F18 Update: register cn.qkfintech.zhiban/update (WinSparkle available only).
-  WinSparkleBridgeRegister(flutter_controller_->engine());
-#endif
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -62,10 +46,6 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
-#ifdef HAVE_WINSPARKLE
-  // F18 Update: stop WinSparkle background threads before teardown.
-  WinSparkleBridgeCleanup();
-#endif
   local_agent_lifecycle_.reset();
   desktop_network_.reset();
   if (flutter_controller_) {
