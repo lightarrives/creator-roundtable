@@ -161,6 +161,8 @@ class CreatorMediaTranscriber {
                     audio,
                     '-l',
                     'auto',
+                    '--prompt',
+                    '以下是普通话的句子，请使用简体中文输出。',
                     '-osrt',
                     '-of',
                     base
