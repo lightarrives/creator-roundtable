@@ -70,6 +70,7 @@ Future<List<Map<String, Object>>> buildCreatorGraphTopics({
   required Map<String, Object?>? previous,
   required CreatorCompletion complete,
   bool preserveReconciledTopics = false,
+  void Function(int current, int total)? onBatch,
 }) async {
   final prior =
       previous == null ? <CreatorGraphTopic>[] : creatorGraphTopics(previous);
@@ -136,7 +137,9 @@ Future<List<Map<String, Object>>> buildCreatorGraphTopics({
     }
   }
   final ids = pending.keys.toList();
+  final totalBatches = (ids.length + 11) ~/ 12;
   for (var offset = 0; offset < ids.length; offset += 12) {
+    onBatch?.call((offset ~/ 12) + 1, totalBatches);
     final batch = ids.skip(offset).take(12).toSet();
     final existingIds = catalog.keys.toSet();
     const topicPrompt =

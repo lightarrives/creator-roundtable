@@ -291,8 +291,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   bool _importingSubtitles = false;
   CreatorMediaTranscriber? _transcriber;
   String? _transcriptionProgress;
-  CancelToken? _expertCancel;
-  String? _expertCreatorId;
+  final _expertCancels = <String, CancelToken>{};
+  Future<void> _topicPublishLock = Future<void>.value();
   LocalWorkspaceStore? _checkedExpertQueue;
   bool _drainingExpertQueue = false;
   bool _recheckExpertQueue = false;
@@ -302,7 +302,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   @override
   void dispose() {
     _transcriber?.dispose();
-    _expertCancel?.cancel();
+    for (final cancel in _expertCancels.values) {
+      cancel.cancel();
+    }
+    _expertCancels.clear();
     for (final run in _backgroundImports.values) {
       unawaited(run.processing.whenComplete(run.disposeStatus));
     }
@@ -807,12 +810,14 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         report(CreatorImportStage.saved, '沿用此前发布的专家版本，可参与圆桌问答。');
         return;
       }
-      if (evidence.isEmpty || selectedModel == null || _expertCancel != null) {
+      if (evidence.isEmpty ||
+          selectedModel == null ||
+          _expertCancels.containsKey(saved.creatorId)) {
         final message = evidence.isEmpty
             ? '专家待补充作品。请先转写归档媒体、导入字幕或补充图文证据。'
             : selectedModel == null
                 ? '作品已保存。请先前往「配置」配置可用模型，再回详情继续生成。'
-                : '另一个专家任务正在处理，可稍后在博主详情生成专家。';
+                : '该博主已在蒸馏中，可在博主详情查看进度。';
         report(CreatorImportStage.saved, message);
         return;
       }
@@ -852,6 +857,17 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       final snap = jsonDecode(job['model_snapshot'] as String) as Map;
       return jsonEncode([snap['provider_id'], snap['model_id']]) ==
           selectedModel;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  bool _hasDistillCheckpoint(LocalRow job) {
+    try {
+      final result =
+          jsonDecode(job['result_payload'] as String? ?? '{}') as Map;
+      return (result['evidence_offset'] as int? ?? 0) > 0 ||
+          (result['batch'] as int? ?? 0) > 0;
     } catch (_) {
       return false;
     }
@@ -2675,7 +2691,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     final id = creator['id'] as String;
     final run = _runningSyncs[id];
     final mediaRunning = _mediaJobs.containsKey(id);
-    final distillRunning = _expertCancel != null && _expertCreatorId == id;
+    final distillRunning = _expertCancels.containsKey(id);
     final portraitRunning = _pendingSeatWrites.contains(id);
     final failure = _syncFailures[id];
 
@@ -2799,7 +2815,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             );
           }
           if (task != null && status == 'interrupted') {
-            final busy = _expertCancel != null ||
+            final busy = _expertCancels.containsKey(id) ||
                 _importingSubtitles ||
                 _mediaJobs.containsKey(id) ||
                 _runningSyncs.containsKey(id) ||
@@ -3260,7 +3276,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         }
       }
     }
-    final busy = _expertCancel != null ||
+    final busy = _expertCancels.containsKey(id) ||
         _importingSubtitles ||
         _mediaJobs.containsKey(id) ||
         _runningSyncs.containsKey(id) ||
@@ -3275,7 +3291,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         final data = snapshot.data;
         if (data == null) return const SizedBox.shrink();
         final [published, task] = data;
-        final activeDistill = _expertCancel != null && _expertCreatorId == id;
+        final activeDistill = _expertCancels.containsKey(id);
         final queued = !activeDistill && task?['status'] == 'queued';
         final running = activeDistill ||
             task?['status'] == 'running' ||
@@ -3359,8 +3375,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         }
 
         if (canResume) {
+          final hasCheckpoint = _hasDistillCheckpoint(task) &&
+              (model == null || _matchesModelSnapshot(task, model));
           final baseError = '${task['error'] ?? '可沿用原模型和证据继续'}';
-          final description = canPrepare
+          final description = canPrepare && !hasCheckpoint
               ? '$baseError（另有 ${pendingMedia.length} 条作品待转写，继续时会自动补齐）'
               : baseError;
           final isFailed = task['status'] == 'failed';
@@ -3440,7 +3458,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                   style: tonedActionButton(tone),
                   onPressed: busy
                       ? null
-                      : canPrepare && model != null
+                      : canPrepare && model != null && !hasCheckpoint
                           ? () => _prepareAndDistillCreator(
                               store, creator, model, pendingMedia,
                               priorEvidence: sameUnfinishedEvidence
@@ -3579,7 +3597,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     String? model,
   ) async {
     final id = creator['id'] as String;
-    if (_expertCancel != null ||
+    if (_expertCancels.containsKey(id) ||
         _mediaJobs.containsKey(id) ||
         _runningSyncs.containsKey(id) ||
         _openSyncDialogs.contains(id) ||
@@ -3609,7 +3627,12 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     final evidence = creatorEvidence(works);
     final sameUnfinishedEvidence = !creatorEvidenceHasChanged(
         evidence, task['source_snapshot'] as String);
-    if (published == null && pendingMedia.isNotEmpty && model != null) {
+    final hasCheckpoint = _hasDistillCheckpoint(task) &&
+        (model == null || _matchesModelSnapshot(task, model));
+    if (published == null &&
+        pendingMedia.isNotEmpty &&
+        model != null &&
+        !hasCheckpoint) {
       await _prepareAndDistillCreator(
         store,
         creator,
@@ -3643,7 +3666,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         _runningSyncs.containsKey(id) ||
         _openSyncDialogs.contains(id) ||
         _importingSubtitles ||
-        _expertCancel != null) {
+        _expertCancels.containsKey(id)) {
       return;
     }
     final transcriber = CreatorMediaTranscriber();
@@ -3711,7 +3734,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         });
         return;
       }
-      if (_expertCancel != null) {
+      if (_expertCancels.containsKey(id)) {
         setState(() => _expertMessages[id] = '逐字稿已保存，当前专家任务结束后可继续生成。');
         return;
       }
@@ -3828,9 +3851,15 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         'has_avatar': (profile['avatar_url'] as String?)?.isNotEmpty == true,
       };
 
+  Future<T> _withTopicPublishLock<T>(Future<T> Function() action) {
+    final previous = _topicPublishLock;
+    final completer = Completer<void>();
+    _topicPublishLock = completer.future;
+    return previous.then((_) => action()).whenComplete(completer.complete);
+  }
+
   Future<void> _drainExpertQueue(LocalWorkspaceStore store,
       {String? progressJob, ValueChanged<String>? onProgress}) async {
-    if (_expertCancel != null) return;
     if (_drainingExpertQueue) {
       _recheckExpertQueue = true;
       return;
@@ -3839,16 +3868,17 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     try {
       do {
         _recheckExpertQueue = false;
-        while (mounted && _expertCancel == null) {
+        while (mounted) {
           final job = await store.nextQueuedCreatorExpertJob();
-          if (!mounted || _expertCancel != null || job == null) break;
+          if (!mounted || job == null) break;
           final request = jsonDecode(job['request_payload'] as String) as Map;
           final id = (request['creator_ids'] as List).single as String;
+          if (_expertCancels.containsKey(id)) break;
           await _distillCreator(store, {'id': id}, const [], null,
               retry: job,
               onProgress: progressJob == job['id'] ? onProgress : null);
         }
-      } while (mounted && _expertCancel == null && _recheckExpertQueue);
+      } while (mounted && _recheckExpertQueue);
     } catch (error) {
       debugPrint(
           '[creator-roundtable] failed to process expert queue: ${error.runtimeType}');
@@ -3860,8 +3890,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   Future<bool> _distillCreator(LocalWorkspaceStore store, LocalRow creator,
       List<LocalRow> works, String? selectedModel,
       {LocalRow? retry, ValueChanged<String>? onProgress}) async {
-    if (_expertCancel != null) return false;
     final id = creator['id'] as String;
+    if (_expertCancels.containsKey(id)) return false;
     final cancel = CancelToken();
     void reportDistill(String message) {
       if (!mounted) return;
@@ -3873,8 +3903,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     }
 
     setState(() {
-      _expertCancel = cancel;
-      _expertCreatorId = id;
+      _expertCancels[id] = cancel;
       _invalidateCreatorRailState(store, id);
       _syncLogsOpen.remove('closed:$id');
       _expertMessages[id] = '正在准备作品证据…';
@@ -3982,59 +4011,81 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       if (mounted) {
         reportDistill('正在整理知识图谱主题…');
       }
-      List<Map<String, Object>> topics;
-      try {
-        topics = await buildCreatorGraphTopics(
+      final version = await _withTopicPublishLock(() async {
+        if (cancel.isCancelled) {
+          throw const CreatorWorkflowException('专家生成已中断。');
+        }
+        List<Map<String, Object>> topics;
+        try {
+          topics = await buildCreatorGraphTopics(
+            methods: merged,
+            evidence: evidence,
+            published: await store.publishedCreatorExperts(),
+            previous: previous,
+            complete: model.complete,
+            preserveReconciledTopics: true,
+            onBatch: (current, total) {
+              if (mounted) {
+                reportDistill('正在整理知识图谱主题（第 $current / $total 批）…');
+              }
+            },
+          );
+        } on CreatorWorkflowException catch (error) {
+          if (cancel.isCancelled) rethrow;
+          debugPrint(
+              '[creator-roundtable] graph topics degraded to fallback: $error');
+          topics = const [];
+        }
+        if (cancel.isCancelled) {
+          throw const CreatorWorkflowException('专家生成已中断。');
+        }
+        List<Map<String, Object>> precedence;
+        try {
+          precedence = await buildCreatorGraphPrecedence(
+            methods: merged,
+            evidence: evidence,
+            previous: previous,
+            complete: model.complete,
+            onBatch: (current, total) {
+              if (mounted) {
+                reportDistill('正在分析方法前置关系（第 $current / $total 批）…');
+              }
+            },
+          );
+        } on CreatorWorkflowException catch (error) {
+          if (cancel.isCancelled) rethrow;
+          debugPrint(
+              '[creator-roundtable] graph precedence degraded to empty: $error');
+          precedence = const [];
+        }
+        if (cancel.isCancelled) {
+          throw const CreatorWorkflowException('专家生成已中断。');
+        }
+        if (mounted) {
+          reportDistill('正在发布专家版本…');
+        }
+        return store.publishCreatorExpert(
+          creatorId: id,
+          jobId: jobId!,
           methods: merged,
           evidence: evidence,
-          published: await store.publishedCreatorExperts(),
-          previous: previous,
-          complete: model.complete,
-          preserveReconciledTopics: true,
+          graphTopics: topics,
+          graphPrecedence: precedence,
+          skillProfile: creatorExpertProfile(
+            author: identity,
+            methods: merged,
+            evidence: evidence,
+            previousVersion: previous?['version'] as int? ?? 0,
+            previousMethods: previous == null
+                ? const []
+                : ((jsonDecode(previous['content'] as String)
+                        as Map)['methods'] as List)
+                    .whereType<Map<String, dynamic>>()
+                    .toList(),
+          ),
+          expectedBaseVersion: baseVersion,
         );
-      } on CreatorWorkflowException catch (error) {
-        if (cancel.isCancelled) rethrow;
-        debugPrint(
-            '[creator-roundtable] graph topics degraded to fallback: $error');
-        topics = const [];
-      }
-      if (cancel.isCancelled) throw const CreatorWorkflowException('专家生成已中断。');
-      List<Map<String, Object>> precedence;
-      try {
-        precedence = await buildCreatorGraphPrecedence(
-          methods: merged,
-          evidence: evidence,
-          previous: previous,
-          complete: model.complete,
-        );
-      } on CreatorWorkflowException catch (error) {
-        if (cancel.isCancelled) rethrow;
-        debugPrint(
-            '[creator-roundtable] graph precedence degraded to empty: $error');
-        precedence = const [];
-      }
-      if (cancel.isCancelled) throw const CreatorWorkflowException('专家生成已中断。');
-      final version = await store.publishCreatorExpert(
-        creatorId: id,
-        jobId: jobId,
-        methods: merged,
-        evidence: evidence,
-        graphTopics: topics,
-        graphPrecedence: precedence,
-        skillProfile: creatorExpertProfile(
-          author: identity,
-          methods: merged,
-          evidence: evidence,
-          previousVersion: previous?['version'] as int? ?? 0,
-          previousMethods: previous == null
-              ? const []
-              : ((jsonDecode(previous['content'] as String) as Map)['methods']
-                      as List)
-                  .whereType<Map<String, dynamic>>()
-                  .toList(),
-        ),
-        expectedBaseVersion: baseVersion,
-      );
+      });
       if (mounted) {
         final synced = request['trigger'] == 'work-sync';
         final doneMessage = synced
@@ -4094,8 +4145,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       if (mounted) {
         setState(() {
           _invalidateCreatorRailState(store, id);
-          _expertCancel = null;
-          _expertCreatorId = null;
+          if (identical(_expertCancels[id], cancel)) {
+            _expertCancels.remove(id);
+          }
         });
         if (!_drainingExpertQueue) unawaited(_drainExpertQueue(store));
       }
@@ -4150,7 +4202,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         date == null ? null : TimeOfDay.fromDateTime(date).format(context);
     final run = _runningSyncs[id];
     final mediaRunning = _mediaJobs.containsKey(id);
-    final distillRunning = _expertCancel != null && _expertCreatorId == id;
+    final distillRunning = _expertCancels.containsKey(id);
     final backgroundImport = creator['channel'] == 'douyin'
         ? _backgroundImports[creator['source_account_id']]?.status
         : null;
@@ -4560,7 +4612,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     bool active() => mounted && identical(_syncKnowledgeRequests[id], request);
     const checking = '正在检查可更新的作品证据…';
     try {
-      if (_expertCancel == null) {
+      if (!_expertCancels.containsKey(id)) {
         setState(() => _expertMessages[id] = checking);
       }
       run.mediaSummary = await _archiveRemoteMedia(store, id, synced,
@@ -4595,7 +4647,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         }
         if ((status == 'failed' || status == 'interrupted') &&
             _matchesModelSnapshot(pending, model)) {
-          if (_expertCancel == null) {
+          if (!_expertCancels.containsKey(id)) {
             run.update('检测到上次蒸馏断点，正在继续蒸馏…');
             await _distillCreator(store, creator, const [], model,
                 retry: pending, onProgress: run.update);
@@ -5096,7 +5148,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   void _refreshAfterWorkEdit(LocalRow work) {
     if (!mounted) return;
     setState(() {
-      if (_expertCancel == null) _expertMessages.remove(work['creator_id']);
+      if (!_expertCancels.containsKey(work['creator_id'])) {
+        _expertMessages.remove(work['creator_id']);
+      }
       _revision++;
     });
   }

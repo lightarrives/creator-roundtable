@@ -104,6 +104,7 @@ Future<List<Map<String, Object>>> buildCreatorGraphPrecedence({
   required List<Map<String, Object>> evidence,
   required Map<String, Object?>? previous,
   required CreatorCompletion complete,
+  void Function(int current, int total)? onBatch,
 }) async {
   final byId = {for (final method in methods) method['id'] as String: method};
   final texts = {
@@ -187,7 +188,9 @@ Future<List<Map<String, Object>>> buildCreatorGraphPrecedence({
             oldSources[entry.key] != text ||
             entry.value.any(changed.contains));
   }).toList();
+  final totalBatches = (candidates.length + 3) ~/ 4;
   for (var offset = 0; offset < candidates.length; offset += 4) {
+    onBatch?.call((offset ~/ 4) + 1, totalBatches);
     final batch = candidates.skip(offset).take(4).toList();
     List<dynamic>? rawPrecedence;
     for (var attempt = 0; attempt < 3; attempt++) {

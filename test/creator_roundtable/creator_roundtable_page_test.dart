@@ -1694,7 +1694,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('另一位博主蒸馏期间同步作品，任务排队后自动开始', (tester) async {
+  testWidgets('另一位博主蒸馏期间同步作品，直接并行开始知识更新而不互相阻塞', (tester) async {
     SharedPreferences.setMockInitialValues({
       'creator_roundtable.model.v1': '["test","gpt-test-a"]',
     });
@@ -1731,17 +1731,15 @@ void main() {
     });
     await tester.pumpAndSettle();
 
-    expect(store.task?['status'], 'queued');
     expect(jsonDecode(store.task!['model_snapshot'] as String),
         {'provider_id': 'test', 'model_id': 'gpt-test-a'});
-    expect(find.textContaining('已排队'), findsWidgets);
-    expect(credentials.requested, 1);
+    // 第一位博主尚未结束时，第二位博主已直接并行触发蒸馏（不再串行阻塞）。
+    expect(credentials.requested, 2);
     await tester.tap(find.text('完成').hitTestable());
     await tester.pumpAndSettle();
     credentials.active.complete(null);
     await tester.pumpAndSettle();
 
-    expect(credentials.requested, 2);
     expect(store.task?['status'], 'failed');
     expect(find.text('重试知识更新'), findsOneWidget);
   });
