@@ -1,0 +1,5 @@
+PRODUCT_NAME = 博主圆桌
+PRODUCT_BUNDLE_IDENTIFIER = cn.qkfintech.zhiban.roundtable
+ZHIBAN_APPICON_NAME = RoundtableAppIcon
+PRODUCT_COPYRIGHT = Copyright © 2026 cn.qkfintech.zhiban. All rights reserved.
+MACOSX_DEPLOYMENT_TARGET = 13.0

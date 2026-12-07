@@ -1,0 +1,153 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:creator_roundtable/pages/creator_roundtable/services/douyin_creator_runtime.dart';
+import 'package:creator_roundtable/pages/creator_roundtable/services/douyin_creator_service.dart';
+
+void main() {
+  testWidgets('抖音读取串行，429 后退避并可取消等待中的任务', (tester) async {
+    final queue = DouyinReadQueue(now: tester.binding.clock.now);
+    final firstRead = Completer<void>();
+    final cancelFirst = Completer<void>();
+    final cancelSecond = Completer<void>();
+    final cancelThird = Completer<void>();
+    final messages = <String>[];
+    final events = <String>[];
+    var attempts = 0;
+
+    final first = queue.read(() async {
+      events.add('读取 A');
+      if (++attempts == 1) {
+        await firstRead.future;
+        throw const DouyinCreatorException('限流',
+            code: 'rate_limited', retryAfter: Duration(seconds: 12));
+      }
+      return 'A';
+    }, cancelled: cancelFirst.future, onWait: messages.add);
+    final second = queue.read(() async {
+      events.add('读取 B');
+      return 'B';
+    }, cancelled: cancelSecond.future, onWait: messages.add);
+    final cancelled =
+        expectLater(second, throwsA(isA<DouyinCreatorException>()));
+    final third = queue.read(() async {
+      events.add('读取 C');
+      return 'C';
+    }, cancelled: cancelThird.future, onWait: messages.add);
+
+    await tester.pump();
+    expect(events, ['读取 A']);
+    cancelSecond.complete();
+    firstRead.complete();
+    await tester.pump();
+    await cancelled;
+    expect(messages, contains('抖音暂时限流，正在退避后重试…'));
+    await tester.pump(const Duration(seconds: 11));
+    expect(events, ['读取 A']);
+    await tester.pump(const Duration(seconds: 1));
+    expect(await first, 'A');
+    expect(events, ['读取 A', '读取 A']);
+    await tester.pump(const Duration(milliseconds: 999));
+    expect(events, ['读取 A', '读取 A']);
+    await tester.pump(const Duration(milliseconds: 1001));
+    expect(await third, 'C');
+    expect(events, ['读取 A', '读取 A', '读取 C']);
+    cancelFirst.complete();
+    cancelThird.complete();
+    await tester.pump();
+  });
+
+  testWidgets('同一请求连续两次限流后停止，下一任务继续等待', (tester) async {
+    final queue = DouyinReadQueue(now: tester.binding.clock.now);
+    final cancel = Completer<void>();
+    var attempts = 0;
+    var following = 0;
+    final failed = expectLater(
+      queue.read(() async {
+        attempts++;
+        throw const DouyinCreatorException('限流', code: 'rate_limited');
+      }, cancelled: cancel.future, onWait: (_) {}),
+      throwsA(isA<DouyinCreatorException>()),
+    );
+    final next = queue.read(() async => ++following,
+        cancelled: cancel.future, onWait: (_) {});
+
+    await tester.pump();
+    expect(attempts, 1);
+    await tester.pump(const Duration(seconds: 10));
+    await failed;
+    expect(attempts, 2);
+    await tester.pump(const Duration(seconds: 17));
+    expect(following, 0);
+    await tester.pump(const Duration(seconds: 8));
+    expect(await next, 1);
+    expect(attempts, 2);
+    cancel.complete();
+    await tester.pump();
+  });
+
+  testWidgets('超过一分钟的 Retry-After 停止运行并拒绝立即重发', (tester) async {
+    final queue = DouyinReadQueue(now: tester.binding.clock.now);
+    final cancel = Completer<void>();
+    var attempts = 0;
+    Future<void> read() => queue.read(() async {
+          attempts++;
+          throw const DouyinCreatorException('限流',
+              code: 'rate_limited', retryAfter: Duration(minutes: 5));
+        }, cancelled: cancel.future, onWait: (_) {});
+
+    final first = expectLater(read(), throwsA(isA<DouyinCreatorException>()));
+    await tester.pump();
+    await first;
+    final second = expectLater(read(), throwsA(isA<DouyinCreatorException>()));
+    await tester.pump();
+    await second;
+    expect(attempts, 1);
+    cancel.complete();
+    await tester.pump();
+  });
+
+  test('首次使用自动准备抖音环境，并发请求和重开复用同一安装', () async {
+    final directory = await Directory.systemTemp.createTemp('douyin-runtime-');
+    addTearDown(() => directory.delete(recursive: true));
+    final adapter = await File('assets/tools/douyin_creator.py').readAsString();
+    final progress = <String>[];
+    void record(DouyinReadStep step, String message) => progress.add(message);
+    final results = await Future.wait([
+      DouyinCreatorRuntime(supportDirectory: directory)
+          .prepare(adapter, record),
+      DouyinCreatorRuntime(supportDirectory: directory)
+          .prepare(adapter, record),
+    ]);
+    final runtime = results.first;
+    expect(results.last, runtime);
+    expect(runtime.python, startsWith(directory.path));
+    expect(progress.where((status) => status == '正在安装抖音解析依赖…'), hasLength(1));
+    expect(progress.any((status) => status.startsWith('正在下载安装工具')), isTrue);
+
+    final process = await Process.start(
+        runtime.python, ['-I', '-X', 'utf8', runtime.runner],
+        workingDirectory: runtime.directory);
+    final stdout = utf8.decoder.bind(process.stdout).join();
+    final stderr = utf8.decoder.bind(process.stderr).join();
+    process.stdin.write('{}');
+    await process.stdin.close();
+    expect(await process.exitCode, 0, reason: await stderr);
+    expect(jsonDecode(await stdout), containsPair('code', 'auth_required'));
+
+    progress.clear();
+    final cached = await DouyinCreatorRuntime(supportDirectory: directory)
+        .prepare(adapter, record);
+    expect(cached, runtime);
+    expect(progress, isEmpty);
+    final updated = await DouyinCreatorRuntime(supportDirectory: directory)
+        .prepare('$adapter\n# Updated adapter\n', record);
+    expect(updated.python, runtime.python);
+    expect(updated.runner, isNot(runtime.runner));
+    expect(progress, isEmpty);
+  },
+      skip: Platform.environment['ROUNDTABLE_TEST_DOUYIN_RUNTIME'] != '1',
+      timeout: const Timeout(Duration(minutes: 9)));
+}

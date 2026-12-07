@@ -1,0 +1,59 @@
+name: creator_roundtable
+description: 博主圆桌 · 本地博主知识蒸馏、圆桌专家问答与知识资产桌面应用
+version: 1.0.0+1
+publish_to: none
+
+environment:
+  sdk: ">=3.2.0 <4.0.0"
+  flutter: ">=3.35.6"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  archive: ^4.0.9
+  audioplayers: ^6.7.1
+  bot_toast: ^4.1.3
+  cached_network_image: ^3.3.1
+  crypto: ^3.0.5
+  cupertino_icons: ^1.0.8
+  dio: ^5.9.0
+  file_selector: ^1.0.3
+  flutter_inappwebview: ^6.1.5
+  flutter_riverpod: ^3.3.1
+  flutter_secure_storage: ^9.2.4
+  flutter_smooth_markdown: ^0.7.4
+  flutter_svg: ^2.2.3
+  go_router: ^17.2.0
+  open_file: ^3.5.11
+  path: ^1.9.1
+  path_provider: ^2.1.5
+  pdf: ^3.11.3
+  screen_retriever: ^0.2.2
+  shared_preferences: ^2.5.5
+  sqflite: ^2.4.2
+  sqflite_common_ffi: ^2.3.7+1
+  url_launcher: ^6.3.2
+  uuid: ^4.5.1
+  window_manager: ^0.5.1
+  zhiban_ui:
+    path: packages/zhiban_ui
+
+dependency_overrides:
+  # pdf 3.11.x pins archive <4.1.0, while image 4.11.x requires archive >=4.1.
+  image: 4.5.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/images/
+    - assets/icons/providers/
+    - assets/model_catalog/
+    - assets/file_preview/
+    - assets/tools/
