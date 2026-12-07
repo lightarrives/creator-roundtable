@@ -8,6 +8,7 @@ import '../pages/creator_roundtable/creator_roundtable_page.dart';
 import '../pages/creator_roundtable/creator_roundtable_style.dart';
 import '../pages/model_service/model_service_page.dart';
 import '../routes/route_paths.dart';
+import '../window/windows_window_controls.dart';
 
 class RoundtableApp extends StatefulWidget {
   const RoundtableApp({super.key});
@@ -22,15 +23,25 @@ class _RoundtableAppState extends State<RoundtableApp> {
     routes: [
       GoRoute(
         path: RoutePaths.roundtable,
-        pageBuilder: (context, state) => const NoTransitionPage(
+        pageBuilder: (context, state) => NoTransitionPage(
           child: Scaffold(
             backgroundColor: RoundtablePalette.canvas,
-            body: SafeArea(
-              minimum: EdgeInsets.fromLTRB(20, 0, 20, 16),
-              child: CreatorRoundtablePage(
-                compactHeader: true,
-                initialCreatorListExpanded: true,
-              ),
+            body: Column(
+              children: [
+                if (PlatformUtils.isWindows)
+                  const WindowsTitleBar(
+                    backgroundColor: RoundtablePalette.canvas,
+                  ),
+                const Expanded(
+                  child: SafeArea(
+                    minimum: EdgeInsets.fromLTRB(20, 0, 20, 16),
+                    child: CreatorRoundtablePage(
+                      compactHeader: true,
+                      initialCreatorListExpanded: true,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ),
@@ -85,7 +96,7 @@ class _RoundtableWorkspaceFrame extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
         backgroundColor: Theme.of(context).colorScheme.surface,
         body: SafeArea(
-          minimum: const EdgeInsets.only(top: 32),
+          minimum: EdgeInsets.only(top: PlatformUtils.isMacOS ? 32 : 0),
           child: child,
         ),
       );

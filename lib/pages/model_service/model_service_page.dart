@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:creator_roundtable/config/color_config.dart';
+import 'package:zhiban_ui/utils/platform_utils.dart';
 import 'package:zhiban_ui/widgets/ui_dropdown_menu.dart';
 import 'package:zhiban_ui/widgets/ui_field_style.dart';
 import 'package:creator_roundtable/widgets/ui/ui_page_bar.dart';
@@ -231,7 +232,8 @@ PreferredSizeWidget _buildRoundtableAppBar(
   required int defaultSetCount,
 }) {
   final scheme = Theme.of(context).colorScheme;
-  final showSummary = MediaQuery.sizeOf(context).width >= 520;
+  final showSummary =
+      MediaQuery.sizeOf(context).width >= (PlatformUtils.isWindows ? 680 : 520);
   return UiPageBar(
     titleWidget: Row(
       mainAxisSize: MainAxisSize.min,

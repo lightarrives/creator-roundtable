@@ -49,7 +49,8 @@ class WindowController {
     final options = WindowOptions(
       center: true,
       skipTaskbar: false,
-      titleBarStyle: PlatformUtils.isWindows ? null : TitleBarStyle.hidden,
+      titleBarStyle: TitleBarStyle.hidden,
+      windowButtonVisibility: !PlatformUtils.isWindows,
     );
 
     await windowManager.waitUntilReadyToShow(options, () async {

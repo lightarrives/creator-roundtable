@@ -1269,7 +1269,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     return Padding(
       padding: EdgeInsets.fromLTRB(
         compact ? 0 : 20,
-        Platform.isMacOS ? (compact ? 36 : 12) : 8,
+        Platform.isMacOS
+            ? (compact ? 36 : 12)
+            : (Platform.isWindows && compact ? 4 : 8),
         compact ? 0 : 20,
         6,
       ),
@@ -3007,7 +3009,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         final header = Padding(
           padding: EdgeInsets.fromLTRB(
             0,
-            Platform.isMacOS ? (compact ? 36 : 12) : 8,
+            Platform.isMacOS
+                ? (compact ? 36 : 12)
+                : (Platform.isWindows && compact ? 4 : 8),
             0,
             6,
           ),
