@@ -1,36 +1,33 @@
-; F18 桌面更新 · 知办AI Windows 安装器（Inno Setup）。
+﻿; 博主圆桌（Creator Roundtable）Windows 安装器（Inno Setup 6）。
 ;
 ; 用法（在 Windows 上，已装 Inno Setup 6）：
 ;   iscc /DMyAppVersion=1.0.0 installer.iss
-;   产出：Output\ZhiBanAI_Community_1.0.0_windows_x64.exe
+;   产出：Output\CreatorRoundtable_1.0.0_windows_x64.exe
 ;
-; 该安装器由 WinSparkle 在检测到更新后下载并运行，完成自动更新。
 ; 默认从 ..\..\build\windows\x64\runner\Release 取 flutter build windows --release 的产物。
 ; 可用 /DMySourceDir=<目录> 覆盖产物路径。
 ;
-; 版本号默认自动从已构建的 ZhiBanAI.exe 读取（含构建号，如 1.0.0.10008），GUI 点 Compile
-; 也能拿到真实版本；如需自定义版本字符串：iscc /DMyAppVersion=1.0.1 installer.iss
+; 版本号默认自动从已构建的 CreatorRoundtable.exe 读取（含构建号，如 1.0.0.2），GUI 点 Compile
+; 也能拿到真实版本；如需自定义版本字符串：iscc /DMyAppVersion=1.0.0 installer.iss
 
 #ifndef MySourceDir
   #define MySourceDir AddBackslash(ExtractFileDir(ExtractFileDir(RemoveBackslash(SourcePath)))) + "build\windows\x64\runner\Release"
 #endif
 
-#if !FileExists(MySourceDir + "\zhiban-local-bridge.exe")
-  #error 缺少 zhiban-local-bridge.exe，请先运行 flutter build windows --release（Go 需加入 PATH）
-#endif
+#define MyAppName "博主圆桌"
+#define MyAppPublisher "cn.qkfintech.zhiban.roundtable"
+#define MyAppExeName "CreatorRoundtable.exe"
+#define MyAppExeFull MySourceDir + "\" + MyAppExeName
 
-#if !FileExists(MySourceDir + "\WinSparkle.dll")
-  #error 缺少 WinSparkle.dll，请配置 Windows 更新 SDK 后重新运行 flutter build windows --release
+#if !FileExists(MyAppExeFull)
+  #error 找不到 CreatorRoundtable.exe，请先运行 flutter build windows --release
 #endif
 
 #if !FileExists(MySourceDir + "\msvcp140.dll") || !FileExists(MySourceDir + "\vcruntime140.dll") || !FileExists(MySourceDir + "\vcruntime140_1.dll")
   #error 缺少 Release VC++ 运行库，请重新运行 flutter build windows --release；运行库必须随应用分发
 #endif
 
-#if !FileExists(MySourceDir + "\local-agent\manifest.json") || !FileExists(MySourceDir + "\local-agent\node\node.exe") || !FileExists(MySourceDir + "\local-agent\dsh-runtime\native\zhiban-local-sandbox.exe") || !FileExists(MySourceDir + "\local-agent\dsh-runtime\native\zhiban-windows-path.node")
-  #error 缺少 Local Agent 运行组件，请重新运行 flutter build windows --release
-#endif
-#if !FileExists(MySourceDir + "\data\flutter_assets\packages\zhiban_client\assets\file_preview\viewer.html") || !FileExists(MySourceDir + "\WebView2Loader.dll")
+#if !FileExists(MySourceDir + "\data\flutter_assets\assets\file_preview\viewer.html") || !FileExists(MySourceDir + "\WebView2Loader.dll")
   #error 缺少文件预览组件，请重新运行 flutter build windows --release
 #endif
 
@@ -38,24 +35,17 @@
   #define MyWebView2Installer "..\..\build\windows-dependencies\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 #endif
 #if !FileExists(MyWebView2Installer)
-  #error 缺少 WebView2 离线安装器，请先运行 scripts/prepare_webview2_windows.ps1
+  #error 缺少 WebView2 离线安装器，请提供可用的 MicrosoftEdgeWebView2RuntimeInstallerX64.exe（或用 /DMyWebView2Installer=<路径> 指定）
 #endif
 
+#define MyAppFileVersion GetFileVersion(MyAppExeFull)
 #ifndef MyAppVersion
-  #define MyAppExeFull MySourceDir + "\ZhiBanAI.exe"
-  #if !FileExists(MyAppExeFull)
-    #error 找不到 ZhiBanAI.exe，请先运行 flutter build windows --release（或用 /DMyAppVersion=x.y.z 指定版本）
-  #endif
-  #define MyAppVersion GetFileVersion(MyAppExeFull)
+  #define MyAppVersion MyAppFileVersion
 #endif
-
-#define MyAppName "知办AI社区版"
-#define MyAppPublisher "cn.qkfintech.zhiban.community"
-#define MyAppExeName "ZhiBanAI.exe"
 
 [Setup]
-; 社区版专用稳定 AppId；社区升级保持此值，不与商业版共用。
-AppId={{B9176F5C-0428-51DC-8398-2B43190465AE}
+; 博主圆桌独立版专用稳定 AppId，不与知办AI商业版或社区版共用。
+AppId={{E4A7D291-6C38-4F1B-9A5E-8B204D7C1F63}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
@@ -64,7 +54,9 @@ PrivilegesRequired=admin
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=Output
-OutputBaseFilename=ZhiBanAI_Community_{#MyAppVersion}_windows_x64
+OutputBaseFilename=CreatorRoundtable_{#MyAppVersion}_windows_x64
+SetupIconFile=..\runner\resources\app_icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -76,13 +68,13 @@ CloseApplications=yes
 RestartApplications=yes
 SetupLogging=yes
 ; 把版本号写进生成的 setup.exe 文件属性（资源管理器 → 属性 → 详细信息 → 文件版本）。
-; VersionInfoVersion 需为数字版本（如 1.0.1）；MyAppVersion 含非数字后缀时此处会报错。
-VersionInfoVersion={#MyAppVersion}
+; VersionInfoVersion 需为数字版本（如 1.0.0.2）；由 CreatorRoundtable.exe 的 GetFileVersion 提供。
+VersionInfoVersion={#MyAppFileVersion}
 VersionInfoProductVersion={#MyAppVersion}
 VersionInfoProductName={#MyAppName}
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
-; 未做 Authenticode 代码签名：安装/更新首启会触发 SmartScreen「未知发布者」提示（见 F18 §6.2）。
+; 未做 Authenticode 代码签名：安装/更新首启会触发 SmartScreen「未知发布者」提示。
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
@@ -92,7 +84,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#MySourceDir}\*"; DestDir: "{app}"; Excludes: "\.local-agent-*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MyWebView2Installer}"; DestDir: "{tmp}"; DestName: "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: dontcopy
 
 [Icons]
@@ -100,31 +92,9 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-; 安装/升级完成后启动应用（WinSparkle 静默更新场景由 RestartApplications 负责重启）。
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  RuntimeDir: String;
-  ExitCode: Integer;
-begin
-  if CurStep <> ssPostInstall then Exit;
-  RuntimeDir := ExpandConstant('{app}\local-agent');
-  { Only public, bundled program files. Users' workspaces/credentials are outside
-    this tree. AppContainers need their own read/execute ACE; Users RX does not
-    suffice, and ordinary users cannot set DACLs on administrator-owned installs.
-    Numeric SID avoids localized group names. Preserve all other permissions. }
-  if not DirExists(RuntimeDir) then
-    RaiseException('本地运行组件目录缺失，安装无法完成。');
-  if not Exec(ExpandConstant('{sys}\icacls.exe'),
-      '"' + RuntimeDir + '" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /Q',
-      '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-    RaiseException('无法设置本地运行组件读取权限，安装无法完成。');
-  if ExitCode <> 0 then
-    RaiseException('设置本地运行组件读取权限失败（' + IntToStr(ExitCode) + '），安装无法完成。');
-end;
-
 function HasWebView2: Boolean;
 var
   Version: String;

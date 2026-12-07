@@ -69,25 +69,6 @@ target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
 
-# Local Agent is part of every Windows package, not a global runtime prerequisite.
-# TARGET build events must be registered in the directory that creates the target.
-find_package(Python3 3.12 COMPONENTS Interpreter REQUIRED)
-find_program(LOCAL_BRIDGE_GO_EXECUTABLE NAMES go REQUIRED)
-add_custom_target(zhiban-local-bridge-bundle
-  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/bundle_local_bridge_windows.py"
-    "$<TARGET_FILE_DIR:${BINARY_NAME}>/zhiban-local-bridge.exe"
-    --go "${LOCAL_BRIDGE_GO_EXECUTABLE}" --version "${FLUTTER_VERSION}"
-  COMMENT "Build and probe local coding Bridge (Windows x64)" VERBATIM)
-add_dependencies(${BINARY_NAME} zhiban-local-bridge-bundle)
-add_subdirectory("../../../../services/dsh-runtime/native/windows" "${CMAKE_BINARY_DIR}/local-agent-native")
-add_dependencies(${BINARY_NAME} zhiban-local-sandbox zhiban-windows-path)
-add_custom_target(zhiban-local-agent-bundle ALL
-  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/bundle_local_agent_windows.py"
-    "$<TARGET_FILE_DIR:${BINARY_NAME}>/local-agent" --sandbox "$<TARGET_FILE:zhiban-local-sandbox>" --path-addon "$<TARGET_FILE:zhiban-windows-path>"
-  DEPENDS zhiban-local-sandbox zhiban-windows-path
-  COMMENT "Bundle and probe Local Agent (Windows x64)" VERBATIM)
-add_dependencies(${BINARY_NAME} zhiban-local-agent-bundle)
-
 # ============================================================================
 # F16 RTC · 可选 DingRTC Windows native bridge（easyo/rtc/methods + events）。
 # 仅当提供本地 DingRTC Windows SDK 路径时编译；否则 runner 完全不变，
