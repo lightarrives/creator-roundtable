@@ -288,11 +288,12 @@ class DouyinCreatorRuntime {
           ..write(text.substring(start));
       }
     });
+    final stderrDone = stderrSub.asFuture<void>();
     try {
       final stdout = process.stdout.drain<void>();
       await process.stdin.close();
       final exitCode = await process.exitCode.timeout(timeout);
-      await Future.wait([stdout, stderrSub.asFuture<void>()]);
+      await Future.wait([stdout, stderrDone]);
       if (onOutput != null && buffer.isNotEmpty) {
         onOutput(buffer.toString());
       }

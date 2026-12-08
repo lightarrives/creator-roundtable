@@ -158,7 +158,7 @@ void main() {
     final pypiPrefixes = ['https://mirrors.aliyun.com/', 'https://mirrors.tuna.tsinghua.edu.cn/', 'https://files.pythonhosted.org/'];
 
     expect(CreatorRuntimeSources.pythonInstallMirrors.map((e) => e?.split('/').take(3).join('/')),
-        ['https://mirror.nju.edu.cn', 'https://gh-proxy.org', 'https://gh-proxy.com', null]);
+        ['https://gh-proxy.org', 'https://gh-proxy.com', null]);
     expect(CreatorRuntimeSources.douyinPypiIndexes,
         ['https://mirrors.aliyun.com/pypi/simple', 'https://pypi.tuna.tsinghua.edu.cn/simple', 'https://pypi.org/simple']);
     expect(CreatorRuntimeSources.f2ArchiveUrls,

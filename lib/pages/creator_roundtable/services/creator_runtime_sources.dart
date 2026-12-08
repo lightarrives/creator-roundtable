@@ -14,7 +14,6 @@ abstract final class CreatorRuntimeSources {
   ];
 
   static const List<String?> pythonInstallMirrors = [
-    'https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone',
     'https://gh-proxy.org/https://github.com/astral-sh/python-build-standalone/releases/download',
     'https://gh-proxy.com/https://github.com/astral-sh/python-build-standalone/releases/download',
     null,
