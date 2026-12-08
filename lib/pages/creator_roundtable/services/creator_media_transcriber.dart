@@ -22,6 +22,16 @@ class CreatorMediaTranscriber {
     _process?.kill();
   }
 
+  static String formatBatchProgress(int current, int total, String message) {
+    if (message.startsWith('正在下载') ||
+        message.startsWith('正在校验') ||
+        message.startsWith('正在切换') ||
+        message.startsWith('正在准备')) {
+      return message;
+    }
+    return '视频 $current/$total · $message';
+  }
+
   Future<({int saved, int failed, String? failureReason})>
       transcribeArchivedWorks({
     required LocalWorkspaceStore store,
@@ -44,6 +54,7 @@ class CreatorMediaTranscriber {
       return null;
     }
 
+    final pending = <({LocalRow work, String fileName, File media})>[];
     for (final work in await store.creatorWorks(creatorId)) {
       if (_disposed) break;
       if ((workIds != null && !workIds.contains(work['source_work_id'])) ||
@@ -55,16 +66,24 @@ class CreatorMediaTranscriber {
       if (fileName == null) continue;
       final media = await findMedia(fileName);
       if (media == null) continue;
+      pending.add((work: work, fileName: fileName, media: media));
+    }
+
+    final total = pending.length;
+    for (final (index, item) in pending.indexed) {
+      if (_disposed) break;
+      final work = item.work;
       try {
         final result = await transcribe(
-          media: media.path,
-          progress: progress,
+          media: item.media.path,
+          progress: (message) =>
+              progress(formatBatchProgress(index + 1, total, message)),
         );
         if (_disposed) break;
         await store.saveCreatorTranscript(
           workId: work['id'] as String,
           sourceVersion: work['source_version'] as int,
-          archivedMedia: fileName,
+          archivedMedia: item.fileName,
           source: result.source,
           transcript: result.cues.map((cue) => cue.text).join('\n'),
           cues: [

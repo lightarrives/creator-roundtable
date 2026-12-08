@@ -165,6 +165,29 @@ void main() {
       skip: ffmpeg == null
           ? 'Set ROUNDTABLE_TEST_FFMPEG to enable native FFmpeg test'
           : false);
+
+  test('formatBatchProgress 为单条视频转写补充序号，不污染模型下载提示', () {
+    expect(
+      CreatorMediaTranscriber.formatBatchProgress(3, 18, '正在检查媒体中的字幕…'),
+      '视频 3/18 · 正在检查媒体中的字幕…',
+    );
+    expect(
+      CreatorMediaTranscriber.formatBatchProgress(3, 18, '正在提取音轨…'),
+      '视频 3/18 · 正在提取音轨…',
+    );
+    expect(
+      CreatorMediaTranscriber.formatBatchProgress(3, 18, '正在本机转写语音…'),
+      '视频 3/18 · 正在本机转写语音…',
+    );
+    expect(
+      CreatorMediaTranscriber.formatBatchProgress(3, 18, '正在下载本机多语种语音识别模型（51%）'),
+      '正在下载本机多语种语音识别模型（51%）',
+    );
+    expect(
+      CreatorMediaTranscriber.formatBatchProgress(3, 18, '正在准备本机多语种语音识别模型…'),
+      '正在准备本机多语种语音识别模型…',
+    );
+  });
 }
 
 class _FixtureRuntime extends CreatorTranscriptionRuntime {
