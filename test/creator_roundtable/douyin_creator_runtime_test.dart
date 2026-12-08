@@ -158,11 +158,11 @@ void main() {
     final pypiPrefixes = ['https://mirrors.aliyun.com/', 'https://mirrors.tuna.tsinghua.edu.cn/', 'https://files.pythonhosted.org/'];
 
     expect(CreatorRuntimeSources.pythonInstallMirrors.map((e) => e?.split('/').take(3).join('/')),
-        ['https://gh-proxy.com', 'https://mirror.nju.edu.cn', null]);
-    expect(CreatorRuntimeSources.douyinDependencySources.map((s) => s.pypiIndex),
+        ['https://mirror.nju.edu.cn', 'https://gh-proxy.org', 'https://gh-proxy.com', null]);
+    expect(CreatorRuntimeSources.douyinPypiIndexes,
         ['https://mirrors.aliyun.com/pypi/simple', 'https://pypi.tuna.tsinghua.edu.cn/simple', 'https://pypi.org/simple']);
-    expect(CreatorRuntimeSources.douyinDependencySources.first.f2Url, startsWith('https://gh-proxy.com/'));
-    expect(CreatorRuntimeSources.douyinDependencySources.last.f2Url, startsWith('https://github.com/'));
+    expect(CreatorRuntimeSources.f2ArchiveUrls,
+        [startsWith('https://gh-proxy.org/'), startsWith('https://gh-proxy.com/'), startsWith('https://github.com/')]);
 
     for (final abi in const [Abi.macosArm64, Abi.macosX64, Abi.windowsX64]) {
       final uv = CreatorRuntimeSources.uvWheelFor(abi)!;
@@ -174,12 +174,30 @@ void main() {
         expect(digest, matches(sha256Pattern));
       }
       final whisper = CreatorRuntimeSources.whisperCliFor(abi)!;
-      expect(whisper.urls, [startsWith('https://gh-proxy.com/'), startsWith('https://github.com/')]);
+      expect(whisper.urls, [startsWith('https://gh-proxy.org/'), startsWith('https://gh-proxy.com/'), startsWith('https://github.com/')]);
       expect(whisper.digest, matches(sha256Pattern));
     }
 
     expect(CreatorRuntimeSources.whisperModel.urls,
         [startsWith('https://hf-mirror.com/'), startsWith('https://huggingface.co/')]);
     expect(CreatorRuntimeSources.whisperModel.digest, matches(sha256Pattern));
+  });
+
+  test('DouyinCreatorRuntime.parseUvProgress 解析实时阶段进度', () {
+    expect(DouyinCreatorRuntime.parseUvProgress('Downloading cpython-3.12.12-macos-aarch64-none (download) (21.5MiB)'),
+        '正在下载本机 Python 运行环境…');
+    expect(DouyinCreatorRuntime.parseUvProgress('Creating virtual environment at: env'),
+        '正在创建本机 Python 虚拟环境…');
+    expect(DouyinCreatorRuntime.parseUvProgress('Resolved 42 packages in 1.25s'),
+        '已解析 42 个依赖包，准备下载…');
+    expect(DouyinCreatorRuntime.parseUvProgress('Downloading httpx (78.2KiB)'),
+        '正在下载依赖：httpx…');
+    expect(DouyinCreatorRuntime.parseUvProgress('Building f2 @ file:///tmp/f2.zip'),
+        '正在构建依赖：f2…');
+    expect(DouyinCreatorRuntime.parseUvProgress('Prepared 42 packages in 2.10s'),
+        '已准备 42 个依赖包，正在安装…');
+    expect(DouyinCreatorRuntime.parseUvProgress('Installed 42 packages in 0.45s'),
+        '已安装 42 个依赖包，正在验证…');
+    expect(DouyinCreatorRuntime.parseUvProgress('unrelated log line'), isNull);
   });
 }

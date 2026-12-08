@@ -79,6 +79,7 @@ class DouyinCreatorRuntime {
       'UV_CACHE_DIR': '${tools.path}/cache',
       'UV_PYTHON_DOWNLOADS': 'automatic',
       'UV_NO_MODIFY_PATH': '1',
+      'UV_HTTP_TIMEOUT': '30',
     };
     progress(DouyinReadStep.localEnvironment, '正在准备本机环境…');
     await _runWithMirrors(
@@ -104,15 +105,21 @@ class DouyinCreatorRuntime {
           if (mirror != null) 'UV_PYTHON_INSTALL_MIRROR': mirror,
         },
         const Duration(minutes: 4),
+        onOutput: _forwardUvProgress(DouyinReadStep.localEnvironment, progress),
       ),
     );
-    progress(DouyinReadStep.dependencies, '正在安装抖音解析依赖…');
+    progress(DouyinReadStep.dependencies, '正在下载抖音解析源码…');
+    final f2Archive = await _f2Archive(
+      support,
+      (message) => progress(DouyinReadStep.dependencies, message),
+    );
+    progress(DouyinReadStep.dependencies, '正在解析并安装抖音解析依赖…');
     await _runWithMirrors(
-      CreatorRuntimeSources.douyinDependencySources,
+      CreatorRuntimeSources.douyinPypiIndexes,
       DouyinReadStep.dependencies,
       '正在切换抖音解析依赖下载源…',
       progress,
-      (source) => _configure(
+      (pypiIndex) => _configure(
         uv,
         [
           '--no-config',
@@ -121,12 +128,13 @@ class DouyinCreatorRuntime {
           '--python',
           python,
           '--default-index',
-          source.pypiIndex,
-          'f2 @ ${source.f2Url}#sha256=${CreatorRuntimeSources.f2Digest}',
+          pypiIndex,
+          'f2 @ ${Uri.file(f2Archive)}',
         ],
         tools,
         environment,
         const Duration(minutes: 4),
+        onOutput: _forwardUvProgress(DouyinReadStep.dependencies, progress),
       ),
     );
     progress(DouyinReadStep.dependencies, '正在验证抖音解析依赖…');
@@ -146,6 +154,52 @@ class DouyinCreatorRuntime {
     await marker.writeAsString(CreatorRuntimeSources.f2Commit, flush: true);
   }
 
+  static final _ansiEscapePattern = RegExp(r'\x1B\[[0-9;]*[A-Za-z]');
+  static final _resolvedPattern = RegExp(r'Resolved (\d+) packages?');
+  static final _downloadingPattern = RegExp(r'Downloading ([^\s(]+)');
+  static final _buildingPattern = RegExp(r'Building ([^\s(]+)');
+  static final _preparedPattern = RegExp(r'Prepared (\d+) packages?');
+  static final _installedPattern = RegExp(r'Installed (\d+) packages?');
+
+  static String? parseUvProgress(String line) {
+    final text = line.replaceAll(_ansiEscapePattern, '').trim();
+    if (text.isEmpty) return null;
+    if (text.startsWith('Downloading cpython-')) {
+      return '正在下载本机 Python 运行环境…';
+    }
+    if (text.contains('Creating virtual environment')) {
+      return '正在创建本机 Python 虚拟环境…';
+    }
+    if (_resolvedPattern.firstMatch(text) case final m?) {
+      return '已解析 ${m.group(1)} 个依赖包，准备下载…';
+    }
+    if (_downloadingPattern.firstMatch(text) case final m?) {
+      return '正在下载依赖：${m.group(1)}…';
+    }
+    if (_buildingPattern.firstMatch(text) case final m?) {
+      return '正在构建依赖：${m.group(1)}…';
+    }
+    if (_preparedPattern.firstMatch(text) case final m?) {
+      return '已准备 ${m.group(1)} 个依赖包，正在安装…';
+    }
+    if (_installedPattern.firstMatch(text) case final m?) {
+      return '已安装 ${m.group(1)} 个依赖包，正在验证…';
+    }
+    return null;
+  }
+
+  void Function(String line) _forwardUvProgress(
+      DouyinReadStep step, DouyinReadProgress progress) {
+    String? lastMessage;
+    return (line) {
+      final parsed = parseUvProgress(line);
+      if (parsed != null && parsed != lastMessage) {
+        lastMessage = parsed;
+        progress(step, parsed);
+      }
+    };
+  }
+
   Future<void> _runWithMirrors<T>(
     List<T> sources,
     DouyinReadStep step,
@@ -162,6 +216,20 @@ class DouyinCreatorRuntime {
         if (i == sources.length - 1) rethrow;
       }
     }
+  }
+
+  Future<String> _f2Archive(
+      Directory support, void Function(String) progress) {
+    return CreatorComponentInstaller('community-douyin/components',
+            supportDirectory: support)
+        .prepare(
+      label: '抖音解析源码',
+      url: CreatorRuntimeSources.f2ArchiveUrls.first,
+      fallbackUrls: CreatorRuntimeSources.f2ArchiveUrls.sublist(1),
+      digest: CreatorRuntimeSources.f2Digest,
+      output: 'f2-${CreatorRuntimeSources.f2Commit}.zip',
+      progress: progress,
+    );
   }
 
   Future<String> _uv(Directory support, void Function(String) progress) {
@@ -189,8 +257,9 @@ class DouyinCreatorRuntime {
     List<String> arguments,
     Directory tools,
     Map<String, String> environment,
-    Duration timeout,
-  ) async {
+    Duration timeout, {
+    void Function(String line)? onOutput,
+  }) async {
     final Process process;
     try {
       process = await Process.start(executable, arguments,
@@ -198,17 +267,41 @@ class DouyinCreatorRuntime {
     } on ProcessException {
       throw const CreatorWorkflowException('抖音解析组件无法启动，请检查本机权限后重试。');
     }
+    final buffer = StringBuffer();
+    final stderrSub = process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .listen((chunk) {
+      if (onOutput == null) return;
+      buffer.write(chunk);
+      final text = buffer.toString();
+      var start = 0;
+      for (var i = 0; i < text.length; i++) {
+        final code = text.codeUnitAt(i);
+        if (code == 10 || code == 13) {
+          if (i > start) onOutput(text.substring(start, i));
+          start = i + 1;
+        }
+      }
+      if (start > 0) {
+        buffer
+          ..clear()
+          ..write(text.substring(start));
+      }
+    });
     try {
       final stdout = process.stdout.drain<void>();
-      final stderr = process.stderr.drain<void>();
       await process.stdin.close();
       final exitCode = await process.exitCode.timeout(timeout);
-      await Future.wait([stdout, stderr]);
+      await Future.wait([stdout, stderrSub.asFuture<void>()]);
+      if (onOutput != null && buffer.isNotEmpty) {
+        onOutput(buffer.toString());
+      }
       if (exitCode != 0) {
         throw const CreatorWorkflowException('抖音解析组件准备失败，请检查网络和磁盘空间后重试。');
       }
     } on TimeoutException {
       process.kill();
+      unawaited(stderrSub.cancel());
       throw const CreatorWorkflowException('抖音解析组件准备超时，请重试。');
     }
   }

@@ -8,16 +8,20 @@ abstract final class CreatorRuntimeSources {
     'https://files.pythonhosted.org/packages/',
   ];
 
-  static const String githubProxyPrefix = 'https://gh-proxy.com/';
+  static const List<String> githubProxyPrefixes = [
+    'https://gh-proxy.org/',
+    'https://gh-proxy.com/',
+  ];
 
   static const List<String?> pythonInstallMirrors = [
-    '${githubProxyPrefix}https://github.com/astral-sh/python-build-standalone/releases/download',
     'https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone',
+    'https://gh-proxy.org/https://github.com/astral-sh/python-build-standalone/releases/download',
+    'https://gh-proxy.com/https://github.com/astral-sh/python-build-standalone/releases/download',
     null,
   ];
 
   static List<String> _pypi(String path) => [for (final base in pypiPackageBases) '$base$path'];
-  static List<String> _github(String url) => ['$githubProxyPrefix$url', url];
+  static List<String> _github(String url) => [for (final prefix in githubProxyPrefixes) '$prefix$url', url];
 
   // Douyin runtime (uv + Python + f2)
   static const String uvVersion = '0.9.26';
@@ -26,10 +30,12 @@ abstract final class CreatorRuntimeSources {
   static const String f2Digest = 'aa670401de6960824db69e70c17292d9bd3124afa579ec2f16cd974943115ab2';
   static const String f2OfficialUrl = 'https://github.com/Johnserf-Seed/f2/archive/$f2Commit.zip';
 
-  static const List<({String f2Url, String pypiIndex})> douyinDependencySources = [
-    (f2Url: '$githubProxyPrefix$f2OfficialUrl', pypiIndex: 'https://mirrors.aliyun.com/pypi/simple'),
-    (f2Url: '$githubProxyPrefix$f2OfficialUrl', pypiIndex: 'https://pypi.tuna.tsinghua.edu.cn/simple'),
-    (f2Url: f2OfficialUrl, pypiIndex: 'https://pypi.org/simple'),
+  static List<String> get f2ArchiveUrls => _github(f2OfficialUrl);
+
+  static const List<String> douyinPypiIndexes = [
+    'https://mirrors.aliyun.com/pypi/simple',
+    'https://pypi.tuna.tsinghua.edu.cn/simple',
+    'https://pypi.org/simple',
   ];
 
   static ({List<String> urls, String digest})? uvWheelFor(Abi abi) {
