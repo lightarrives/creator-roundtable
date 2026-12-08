@@ -3595,6 +3595,44 @@ void main() {
     expect(find.text('主页测试博主'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('配置渠道弹窗在异步校验抖音授权期间先展示检查中再同步最终状态', (tester) async {
+    final pendingSession = Completer<String>();
+    final controller = LocalWorkspaceController(_DelayedProfileRefreshStore());
+    await tester.binding.setSurfaceSize(const Size(1100, 780));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          localWorkspaceProvider.overrideWith((ref) async => controller),
+          creatorDouyinSessionProvider
+              .overrideWithValue(() => pendingSession.future),
+        ],
+        child: const MaterialApp(
+          home: Scaffold(body: CreatorRoundtablePage()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('关闭引导'));
+    await tester.pumpAndSettle();
+    await _openCreatorPanel(tester);
+    await tester.tap(find.text('配置渠道'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.text('检查中…'), findsOneWidget);
+    expect(find.text('未授权'), findsNothing);
+
+    pendingSession.complete('sessionid=hydrated-cookie');
+    await tester.pumpAndSettle();
+
+    expect(find.text('检查中…'), findsNothing);
+    expect(find.text('已授权'), findsOneWidget);
+    expect(find.text('重新授权'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _DelayedProfileRefreshStore extends _ProfileImportStore {

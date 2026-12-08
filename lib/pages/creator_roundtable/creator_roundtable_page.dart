@@ -139,10 +139,27 @@ String formatDouyinCookieHeader(Iterable<Cookie> cookies) {
   return deduped.entries.map((entry) => '${entry.key}=${entry.value.value}').join('; ');
 }
 
+Future<void>? _macOsCookieStoreReady;
+
+Future<void> _ensureMacOsCookieStoreReady() {
+  if (!Platform.isMacOS) return Future.value();
+  return _macOsCookieStoreReady ??= () async {
+    try {
+      await const MethodChannel('cn.qkfintech.zhiban/local-documents')
+          .invokeMethod<bool>('ensureWebKitCookieStoreReady');
+    } on MissingPluginException {
+      // Widget tests or environments without the macOS runner skip warmup.
+    } on PlatformException {
+      // Fall back to direct CookieManager lookup below.
+    }
+  }();
+}
+
 Future<String> _douyinLoginCookie() async {
   if (InAppWebViewPlatform.instance == null) {
     throw MissingPluginException('当前环境不支持内置抖音登录');
   }
+  await _ensureMacOsCookieStoreReady();
   final manager = CookieManager.instance();
   final url = WebUri('https://www.douyin.com/');
   final first = formatDouyinCookieHeader(await manager.getCookies(url: url));
@@ -7699,6 +7716,7 @@ class _AddDouyinCreatorDialogState
   late final DouyinCreatorService _service;
   final _home = WebUri('https://www.douyin.com/');
   bool _busy = false;
+  bool _checkingCookie = true;
   bool _showAllPreviewWorks = false;
   String _cookie = '';
   DouyinReadStep? _readStep;
@@ -7714,7 +7732,7 @@ class _AddDouyinCreatorDialogState
   void initState() {
     super.initState();
     _service = ref.read(creatorDouyinAdapterProvider)();
-    if (widget.channelOnly) unawaited(_readCookies());
+    unawaited(_readCookies());
   }
 
   Future<void> _readCookies() async {
@@ -7727,6 +7745,10 @@ class _AddDouyinCreatorDialogState
       if (mounted) setState(() => _error = '当前环境无法读取抖音登录状态。');
     } on PlatformException {
       if (mounted) setState(() => _error = '无法读取应用内抖音登录状态。');
+    } finally {
+      if (mounted && _checkingCookie) {
+        setState(() => _checkingCookie = false);
+      }
     }
   }
 
@@ -7760,9 +7782,9 @@ class _AddDouyinCreatorDialogState
       barrierDismissible: false,
       builder: (_) => _DouyinAuthorizationDialog(priorSession: prior),
     );
-    if (!mounted || connected != true) return false;
+    if (!mounted) return false;
     await _readCookies();
-    if (!mounted || _cookie.isEmpty) return false;
+    if (!mounted || connected != true || _cookie.isEmpty) return false;
     if (widget.resumeSync) {
       Navigator.of(context).pop();
     }
@@ -8181,8 +8203,11 @@ class _AddDouyinCreatorDialogState
                   final asset = ClientAssets.path(
                       'assets/images/creator_roundtable_$file');
                   final available = index == 0;
-                  final badge =
-                      available ? (connected ? '已授权' : '未授权') : '暂未开放';
+                  final badge = available
+                      ? (_checkingCookie
+                          ? '检查中…'
+                          : (connected ? '已授权' : '未授权'))
+                      : '暂未开放';
                   const iconSize = 29.0;
                   final fallback = SizedBox.square(
                     dimension: iconSize,
@@ -8247,7 +8272,7 @@ class _AddDouyinCreatorDialogState
                           const SizedBox(width: 8),
                           TextButton(
                             style: _creatorManagementActionStyle,
-                            onPressed: _busy
+                            onPressed: _busy || _checkingCookie
                                 ? null
                                 : () => _authorize(renew: connected),
                             child: Text(connected ? '重新授权' : '去授权'),

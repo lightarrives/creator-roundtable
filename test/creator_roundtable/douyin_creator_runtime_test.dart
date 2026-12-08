@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:creator_roundtable/pages/creator_roundtable/services/creator_runtime_sources.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/douyin_creator_runtime.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/douyin_creator_service.dart';
 
@@ -150,4 +152,34 @@ void main() {
   },
       skip: Platform.environment['ROUNDTABLE_TEST_DOUYIN_RUNTIME'] != '1',
       timeout: const Timeout(Duration(minutes: 9)));
+
+  test('CreatorRuntimeSources 集中配置全平台国内镜像优先、官方源兜底与 SHA-256 摘要', () {
+    final sha256Pattern = RegExp(r'^[0-9a-f]{64}$');
+    final pypiPrefixes = ['https://mirrors.aliyun.com/', 'https://mirrors.tuna.tsinghua.edu.cn/', 'https://files.pythonhosted.org/'];
+
+    expect(CreatorRuntimeSources.pythonInstallMirrors.map((e) => e?.split('/').take(3).join('/')),
+        ['https://gh-proxy.com', 'https://mirror.nju.edu.cn', null]);
+    expect(CreatorRuntimeSources.douyinDependencySources.map((s) => s.pypiIndex),
+        ['https://mirrors.aliyun.com/pypi/simple', 'https://pypi.tuna.tsinghua.edu.cn/simple', 'https://pypi.org/simple']);
+    expect(CreatorRuntimeSources.douyinDependencySources.first.f2Url, startsWith('https://gh-proxy.com/'));
+    expect(CreatorRuntimeSources.douyinDependencySources.last.f2Url, startsWith('https://github.com/'));
+
+    for (final abi in const [Abi.macosArm64, Abi.macosX64, Abi.windowsX64]) {
+      final uv = CreatorRuntimeSources.uvWheelFor(abi)!;
+      final ffmpeg = CreatorRuntimeSources.ffmpegWheelFor(abi)!;
+      for (final (urls, digest) in [(uv.urls, uv.digest), (ffmpeg.urls, ffmpeg.digest)]) {
+        for (var i = 0; i < pypiPrefixes.length; i++) {
+          expect(urls[i], startsWith(pypiPrefixes[i]));
+        }
+        expect(digest, matches(sha256Pattern));
+      }
+      final whisper = CreatorRuntimeSources.whisperCliFor(abi)!;
+      expect(whisper.urls, [startsWith('https://gh-proxy.com/'), startsWith('https://github.com/')]);
+      expect(whisper.digest, matches(sha256Pattern));
+    }
+
+    expect(CreatorRuntimeSources.whisperModel.urls,
+        [startsWith('https://hf-mirror.com/'), startsWith('https://huggingface.co/')]);
+    expect(CreatorRuntimeSources.whisperModel.digest, matches(sha256Pattern));
+  });
 }

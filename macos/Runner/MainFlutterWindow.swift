@@ -2,9 +2,13 @@ import Cocoa
 import FlutterMacOS
 import ImageIO
 import Vision
+import WebKit
 
-class MainFlutterWindow: NSWindow {
+class MainFlutterWindow: NSWindow, WKNavigationDelegate {
   private var documentChannel: FlutterMethodChannel?
+  private var cookieWarmupWebView: WKWebView?
+  private var cookieStoreReady = false
+  private var cookieStoreWaiters: [() -> Void] = []
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -18,7 +22,20 @@ class MainFlutterWindow: NSWindow {
       name: "cn.qkfintech.zhiban/local-documents",
       binaryMessenger: flutterViewController.engine.binaryMessenger
     )
-    documentChannel?.setMethodCallHandler { call, result in
+    documentChannel?.setMethodCallHandler { [weak self] call, result in
+      if call.method == "ensureWebKitCookieStoreReady" {
+        guard let self else {
+          result(true)
+          return
+        }
+        if self.cookieStoreReady {
+          result(true)
+          return
+        }
+        self.cookieStoreWaiters.append { result(true) }
+        self.warmUpWebKitCookieStore()
+        return
+      }
       guard call.method == "recognizeCreatorImage" else {
         result(FlutterMethodNotImplemented)
         return
@@ -46,6 +63,64 @@ class MainFlutterWindow: NSWindow {
     self.styleMask.insert(.fullSizeContentView)
 
     super.awakeFromNib()
+    warmUpWebKitCookieStore()
+  }
+
+  /// Hydrate WKWebsiteDataStore's persistent cookies on launch before Dart checks login state.
+  private func warmUpWebKitCookieStore() {
+    if cookieStoreReady { return }
+    if cookieWarmupWebView == nil {
+      let config = WKWebViewConfiguration()
+      config.websiteDataStore = .default()
+      let webView = WKWebView(frame: .zero, configuration: config)
+      webView.navigationDelegate = self
+      cookieWarmupWebView = webView
+      webView.loadHTMLString("<!doctype html>", baseURL: URL(string: "https://www.douyin.com/"))
+      DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+        self?.completeCookieStoreWarmup()
+      }
+    }
+  }
+
+  private func completeCookieStoreWarmup() {
+    guard !cookieStoreReady else { return }
+    cookieStoreReady = true
+    let waiters = cookieStoreWaiters
+    cookieStoreWaiters.removeAll()
+    for waiter in waiters {
+      waiter()
+    }
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    guard webView === cookieWarmupWebView else { return }
+    WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] _ in
+      DispatchQueue.main.async {
+        self?.completeCookieStoreWarmup()
+      }
+    }
+  }
+
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    guard webView === cookieWarmupWebView else { return }
+    WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] _ in
+      DispatchQueue.main.async {
+        self?.completeCookieStoreWarmup()
+      }
+    }
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    didFailProvisionalNavigation navigation: WKNavigation!,
+    withError error: Error
+  ) {
+    guard webView === cookieWarmupWebView else { return }
+    WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] _ in
+      DispatchQueue.main.async {
+        self?.completeCookieStoreWarmup()
+      }
+    }
   }
 
   private static func recognizeCreatorImage(_ data: Data) throws -> String {

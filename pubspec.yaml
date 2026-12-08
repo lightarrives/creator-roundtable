@@ -1,6 +1,6 @@
 name: creator_roundtable
 description: 博主圆桌 · 本地博主知识蒸馏、圆桌专家问答与知识资产桌面应用
-version: 1.0.0+2
+version: 1.0.0+10
 publish_to: none
 
 environment:

@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'creator_component_installer.dart';
 import 'creator_expert_workflow.dart';
+import 'creator_runtime_sources.dart';
 
 typedef DouyinRuntimePaths = ({String python, String runner, String directory});
 
@@ -19,11 +20,6 @@ class DouyinCreatorRuntime {
   DouyinCreatorRuntime({Directory? supportDirectory})
       : _supportDirectory = supportDirectory;
 
-  static const sourceCommit = 'f6be8c0ffba9a127075bbeafe4838716650b6325';
-  static const _sourceDigest =
-      'aa670401de6960824db69e70c17292d9bd3124afa579ec2f16cd974943115ab2';
-  static const _uvVersion = '0.9.26';
-  static const _pythonVersion = '3.12.12';
   static final _installing = <String, Future<void>>{};
 
   final Directory? _supportDirectory;
@@ -33,7 +29,7 @@ class DouyinCreatorRuntime {
     final support = _supportDirectory ?? await getApplicationSupportDirectory();
     final root = Directory('${support.path}/community-douyin');
     final tools = Directory(
-        '${root.path}/managed-uv$_uvVersion-py$_pythonVersion-$sourceCommit');
+        '${root.path}/managed-uv${CreatorRuntimeSources.uvVersion}-py${CreatorRuntimeSources.pythonVersion}-${CreatorRuntimeSources.f2Commit}');
     final python = Platform.isWindows
         ? '${tools.path}/env/Scripts/python.exe'
         : '${tools.path}/env/bin/python';
@@ -85,7 +81,12 @@ class DouyinCreatorRuntime {
       'UV_NO_MODIFY_PATH': '1',
     };
     progress(DouyinReadStep.localEnvironment, '正在准备本机环境…');
-    await _configure(
+    await _runWithMirrors(
+      CreatorRuntimeSources.pythonInstallMirrors,
+      DouyinReadStep.localEnvironment,
+      '正在切换本机环境下载源…',
+      progress,
+      (mirror) => _configure(
         uv,
         [
           '--no-config',
@@ -94,14 +95,24 @@ class DouyinCreatorRuntime {
           '--clear',
           '--managed-python',
           '--python',
-          _pythonVersion,
+          CreatorRuntimeSources.pythonVersion,
           '${tools.path}/env',
         ],
         tools,
-        environment,
-        const Duration(minutes: 4));
+        {
+          ...environment,
+          if (mirror != null) 'UV_PYTHON_INSTALL_MIRROR': mirror,
+        },
+        const Duration(minutes: 4),
+      ),
+    );
     progress(DouyinReadStep.dependencies, '正在安装抖音解析依赖…');
-    await _configure(
+    await _runWithMirrors(
+      CreatorRuntimeSources.douyinDependencySources,
+      DouyinReadStep.dependencies,
+      '正在切换抖音解析依赖下载源…',
+      progress,
+      (source) => _configure(
         uv,
         [
           '--no-config',
@@ -110,13 +121,14 @@ class DouyinCreatorRuntime {
           '--python',
           python,
           '--default-index',
-          'https://pypi.org/simple',
-          'f2 @ https://github.com/Johnserf-Seed/f2/archive/$sourceCommit.zip'
-              '#sha256=$_sourceDigest',
+          source.pypiIndex,
+          'f2 @ ${source.f2Url}#sha256=${CreatorRuntimeSources.f2Digest}',
         ],
         tools,
         environment,
-        const Duration(minutes: 4));
+        const Duration(minutes: 4),
+      ),
+    );
     progress(DouyinReadStep.dependencies, '正在验证抖音解析依赖…');
     await _configure(
         python,
@@ -131,38 +143,43 @@ class DouyinCreatorRuntime {
         tools,
         environment,
         const Duration(seconds: 30));
-    await marker.writeAsString(sourceCommit, flush: true);
+    await marker.writeAsString(CreatorRuntimeSources.f2Commit, flush: true);
+  }
+
+  Future<void> _runWithMirrors<T>(
+    List<T> sources,
+    DouyinReadStep step,
+    String switchMessage,
+    DouyinReadProgress progress,
+    Future<void> Function(T source) run,
+  ) async {
+    for (var i = 0; i < sources.length; i++) {
+      if (i > 0) progress(step, switchMessage);
+      try {
+        await run(sources[i]);
+        return;
+      } on CreatorWorkflowException {
+        if (i == sources.length - 1) rethrow;
+      }
+    }
   }
 
   Future<String> _uv(Directory support, void Function(String) progress) {
-    final (path, digest, platform) = switch (Abi.current()) {
-      Abi.macosArm64 => (
-          '0d/a2/664a338aefe009f6e38e47455ee2f64a21da7ad431dbcaf8b45d8b1a2b7a',
-          '1b012e6c4dfe767f818cbb6f47d02c207c9b0c82fee69a5de6d26ffb26a3ef3c',
-          'macosx_11_0_arm64',
-        ),
-      Abi.macosX64 => (
-          'a5/8b/68ac5825a615a8697e324f52ac0b92feb47a0ec36a63759c5f2931f0c3a0',
-          'b815e3b26eeed00e00f831343daba7a9d99c1506883c189453bb4d215f54faac',
-          'macosx_10_12_x86_64',
-        ),
-      Abi.windowsX64 => (
-          '07/5d/eb80c6eff2a9f7d5cf35ec84fda323b74aa0054145db28baf72d35a7a301',
-          '0315fc321f5644b12118f9928086513363ed9b29d74d99f1539fda1b6b5478ab',
-          'win_amd64',
-        ),
-      _ => throw const CreatorWorkflowException('当前系统暂不支持抖音作品解析。'),
-    };
+    final spec = CreatorRuntimeSources.uvWheelFor(Abi.current());
+    if (spec == null) {
+      throw const CreatorWorkflowException('当前系统暂不支持抖音作品解析。');
+    }
     final executable = Platform.isWindows ? 'uv.exe' : 'uv';
     return CreatorComponentInstaller('community-douyin/components',
             supportDirectory: support)
         .prepare(
       label: '安装工具',
-      url: 'https://files.pythonhosted.org/packages/$path/'
-          'uv-$_uvVersion-py3-none-$platform.whl',
-      digest: digest,
+      url: spec.urls.first,
+      fallbackUrls: spec.urls.sublist(1),
+      digest: spec.digest,
       output: executable,
-      archiveEntry: 'uv-$_uvVersion.data/scripts/$executable',
+      archiveEntry:
+          'uv-${CreatorRuntimeSources.uvVersion}.data/scripts/$executable',
       progress: progress,
     );
   }

@@ -23,6 +23,7 @@ class CreatorComponentInstaller {
     required String output,
     required void Function(String) progress,
     String? fallbackUrl,
+    List<String> fallbackUrls = const [],
     String? archiveEntry,
     bool windowsWhisperLibraries = false,
   }) async {
@@ -43,7 +44,8 @@ class CreatorComponentInstaller {
       label: label,
       sources: [
         Uri.parse(url),
-        if (fallbackUrl != null) Uri.parse(fallbackUrl)
+        if (fallbackUrl != null) Uri.parse(fallbackUrl),
+        for (final fallback in fallbackUrls) Uri.parse(fallback),
       ],
       digest: digest,
       output: output,
