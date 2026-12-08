@@ -1142,7 +1142,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         loading: () => const Center(child: CupertinoActivityIndicator()),
         error: (_, __) => const Center(child: Text('本地工作区打开失败，请重试')),
         data: (controller) => FutureBuilder<List<LocalRow>>(
-          key: ValueKey(_revision),
+          key: ObjectKey(controller.store),
           future: _profilesFor(controller.store),
           builder: (context, snapshot) {
             if (snapshot.hasError) {

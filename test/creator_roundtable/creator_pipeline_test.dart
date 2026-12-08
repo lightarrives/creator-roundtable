@@ -991,4 +991,109 @@ void main() {
     expect(restoredIds, ['100000000002']);
     expect(resumed.works.map((w) => w['id']), ['100000000002', '100000000003']);
   });
+
+  group('distillation structured output self-healing', () {
+    test('strips <think> decoys and repairs trailing commas and raw newlines',
+        () {
+      const output = '''
+<think>
+草稿示例：{"methods":[{"problem":"思考草稿"}]}
+这里还有不成对的引号 " 和括号 {
+</think>
+说明文字如下：
+```json
+{
+  "methods": [
+    {
+      "problem": "定位核心问题",
+      "applies_when": "第一行
+第二行",
+      "limits": "仅作参考",
+      "steps": [
+        {
+          "action": "先看证据",
+          "evidence_ids": ["e0",],
+        },
+      ],
+    },
+  ],
+}
+```
+''';
+      final decoded = decodeCreatorOutputLenient(output);
+      final methods = decoded['methods'] as List;
+      expect(methods, hasLength(1));
+      expect((methods.single as Map)['problem'], '定位核心问题');
+      expect((methods.single as Map)['applies_when'], '第一行\n第二行');
+    });
+
+    test('accepts top-level JSON array in buildCreatorMethods', () async {
+      final evidence = <Map<String, Object>>[
+        {'id': 'e0', 'text': '先核对原始发票，再确认审批人。'},
+      ];
+      final result = await buildCreatorMethods(
+        evidence,
+        (_, input) async {
+          if (input is List) {
+            return '''
+[
+  {
+    "problem": "核对报销凭证",
+    "applies_when": "收到报销单时",
+    "limits": "不涉及跨期账",
+    "steps": [
+      {"action": "先核对原始发票", "evidence_ids": ["e0"]}
+    ]
+  }
+]
+''';
+          }
+          return '{"supported":[0]}';
+        },
+      );
+      expect(result, hasLength(1));
+      expect(result.single['problem'], '核对报销凭证');
+    });
+
+    test('automatically splits failing batch in half and recovers methods',
+        () async {
+      final evidence = <Map<String, Object>>[
+        {'id': 'e0', 'text': '方法一：先看现金流再看估值。'},
+        {'id': 'e1', 'text': '方法二：先做最小原型验证需求。'},
+      ];
+      final batchSizes = <int>[];
+      final result = await buildCreatorMethods(
+        evidence,
+        (_, input) async {
+          if (input is List) {
+            batchSizes.add(input.length);
+            if (input.length > 1) {
+              // Simulate truncated JSON when the batch has multiple entries.
+              return '{"methods":[{"problem":"截断的';
+            }
+            final cue = input.single as Map;
+            final id = cue['id'] as String;
+            return jsonEncode({
+              'methods': [
+                {
+                  'problem': id == 'e0' ? '看现金流与估值' : '最小原型验证',
+                  'applies_when': '评估阶段',
+                  'limits': '需真实数据',
+                  'steps': [
+                    {'action': '按证据执行', 'evidence_ids': [id]}
+                  ],
+                }
+              ]
+            });
+          }
+          return '{"supported":[0]}';
+        },
+      );
+      expect(batchSizes, [2, 2, 2, 1, 1]);
+      expect(
+        result.map((m) => m['problem']),
+        unorderedEquals(['看现金流与估值', '最小原型验证']),
+      );
+    });
+  });
 }

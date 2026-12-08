@@ -3,7 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:flutter/cupertino.dart'
+    show CupertinoActivityIndicator, CupertinoIcons;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -3558,4 +3559,62 @@ void main() {
     expect(find.widgetWithText(TextButton, '去同步'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('分页同步刷新列表期间页面保持稳定不闪回加载动画', (tester) async {
+    final store = _DelayedProfileRefreshStore();
+    await open(
+      tester,
+      const Size(1200, 850),
+      store: store,
+      configureModels: true,
+      adapter: () => _ProfileImportAdapter(),
+      douyinSession: 'fixture',
+    );
+    await _openCreatorPanel(tester);
+    await tester.tap(find.text('+ 添加博主'));
+    await tester.pumpAndSettle();
+    final field = find.descendant(
+      of: find.byKey(const ValueKey('roundtable-add-link')),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(field, 'https://v.douyin.com/VJEKll0I_Co/');
+    await tester.tap(find.text('读取作品'));
+    await tester.pumpAndSettle();
+
+    store.delayNextProfileRead = true;
+    await tester.tap(find.text('开始蒸馏'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // 当异步重新读取 creatorProfiles() 尚未返回时，不应销毁整页闪出居中 loading 指示器
+    expect(find.byType(CupertinoActivityIndicator), findsNothing);
+    expect(find.text('博主圆桌'), findsWidgets);
+
+    store.completePendingProfileRead();
+    await tester.pumpAndSettle();
+    expect(find.text('主页测试博主'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _DelayedProfileRefreshStore extends _ProfileImportStore {
+  bool delayNextProfileRead = false;
+  Completer<List<LocalRow>>? _pendingRead;
+
+  @override
+  Future<List<LocalRow>> creatorProfiles() {
+    if (delayNextProfileRead && creators.isNotEmpty) {
+      delayNextProfileRead = false;
+      final completer = Completer<List<LocalRow>>();
+      _pendingRead = completer;
+      return completer.future;
+    }
+    return super.creatorProfiles();
+  }
+
+  void completePendingProfileRead() {
+    final pending = _pendingRead;
+    _pendingRead = null;
+    pending?.complete(List<LocalRow>.from(creators));
+  }
 }
