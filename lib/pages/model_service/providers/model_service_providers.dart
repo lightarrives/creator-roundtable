@@ -310,60 +310,79 @@ class ModelProvidersNotifier extends AsyncNotifier<List<AiProviderConfig>> {
       final providers = state.value ?? const <AiProviderConfig>[];
       final catalog = await ref.read(modelCatalogProvider.future);
       for (final provider in providers.where((p) => p.id == providerId)) {
-        var models = [...provider.models];
-        bool isText(AiModelConfig m) =>
-            classifyModelId(m.modelId) == ModelModality.text;
-        final defaults = catalog
-            .modelsFor(provider.catalogId ?? '')
-            .where((m) => classifyModelId(m.modelId) == ModelModality.text);
-        if (!models.any(isText) && defaults.isNotEmpty) {
-          models.add(AiModelConfig(
-              id: _uuid.v4(),
-              modelId: defaults.first.modelId,
-              displayName: defaults.first.displayName));
-        }
-        final firstText = models.where(isText).firstOrNull;
-        if (firstText != null && !models.any((m) => isText(m) && m.enabled)) {
-          models = [
-            for (final m in models)
-              m.id == firstText.id ? m.copyWith(enabled: true) : m
-          ];
-        }
+        final initialModels = [
+          for (final m in provider.models)
+            m.enabled ? m : m.copyWith(enabled: true),
+        ];
         // Saving a key enables the provider immediately. Optional discovery
         // must not turn a successful credential write into a save failure.
-        await updateProvider(provider.copyWith(enabled: true, models: models));
-        if (!models.any(isText)) {
-          ProviderModelFetchResult discovered;
-          try {
-            discovered = await ref.read(providerModelFetcherProvider).fetch(
-                endpointType: catalog.endpointTypeFor(provider),
-                baseUrl: provider.baseUrl,
-                apiKey: apiKey,
-                customHeaders: provider.customHeaders,
-                catalogId: provider.catalogId);
-          } catch (_) {
-            discovered = const ProviderModelFetchResult.fail('获取模型列表失败');
-          }
-          if (!ref.mounted) return;
-          final textModels = discovered.models
-              .where((m) => classifyModelId(m.modelId) == ModelModality.text);
-          if (textModels.isNotEmpty) {
-            final model = textModels.first;
-            final current = (state.value ?? const <AiProviderConfig>[])
-                .where((p) => p.id == providerId)
-                .firstOrNull;
-            if (current == null || current.baseUrl != provider.baseUrl) return;
-            await updateProvider(current.copyWith(models: [
-              ...current.models,
-              AiModelConfig(
-                  id: _uuid.v4(),
-                  modelId: model.modelId,
-                  displayName: model.displayName),
-            ]));
-            continue;
-          }
-          BotToast.showText(text: '密钥已保存，服务商已启用；未发现聊天模型，请获取模型列表或手动添加');
+        await updateProvider(
+            provider.copyWith(enabled: true, models: initialModels));
+
+        ProviderModelFetchResult discovered;
+        try {
+          discovered = await ref.read(providerModelFetcherProvider).fetch(
+              endpointType: catalog.endpointTypeFor(provider),
+              baseUrl: provider.baseUrl,
+              apiKey: apiKey,
+              customHeaders: provider.customHeaders,
+              catalogId: provider.catalogId);
+        } catch (_) {
+          discovered = const ProviderModelFetchResult.fail('获取模型列表失败');
         }
+        if (!ref.mounted) return;
+        final current = (state.value ?? const <AiProviderConfig>[])
+            .where((p) => p.id == providerId)
+            .firstOrNull;
+        if (current == null || current.baseUrl != provider.baseUrl) return;
+
+        final merged = <AiModelConfig>[
+          for (final m in current.models)
+            m.enabled ? m : m.copyWith(enabled: true),
+        ];
+        final seenIds = {
+          for (final m in merged) m.modelId.trim().toLowerCase(),
+        };
+
+        if (discovered.ok && discovered.models.isNotEmpty) {
+          for (final model in discovered.models) {
+            final normalized = model.modelId.trim().toLowerCase();
+            if (normalized.isEmpty || !seenIds.add(normalized)) continue;
+            final group = model.group.isNotEmpty
+                ? model.group
+                : (guessVendorGroup(model.modelId) ?? '');
+            merged.add(AiModelConfig(
+              id: _uuid.v4(),
+              modelId: model.modelId,
+              displayName: model.displayName,
+              groupName: group,
+              capabilities: guessModelCapabilities(model.modelId),
+              enabled: true,
+            ));
+          }
+          await updateProvider(current.copyWith(enabled: true, models: merged));
+          continue;
+        }
+
+        // Fallback to local catalog defaults if live discovery failed or returned empty.
+        final catalogDefaults = catalog.modelsFor(provider.catalogId ?? '');
+        for (final model in catalogDefaults) {
+          final normalized = model.modelId.trim().toLowerCase();
+          if (normalized.isEmpty || !seenIds.add(normalized)) continue;
+          merged.add(AiModelConfig(
+            id: _uuid.v4(),
+            modelId: model.modelId,
+            displayName: model.displayName,
+            groupName: model.groupName,
+            capabilities: model.capabilities,
+            enabled: true,
+          ));
+        }
+        if (merged.isNotEmpty) {
+          await updateProvider(current.copyWith(enabled: true, models: merged));
+          continue;
+        }
+        BotToast.showText(text: '密钥已保存，服务商已启用；未发现可用模型，请获取模型列表或手动添加');
       }
     }
   }

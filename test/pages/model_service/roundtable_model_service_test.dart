@@ -15,7 +15,49 @@ import 'package:creator_roundtable/pages/model_service/models/catalog_entry.dart
 import 'package:creator_roundtable/pages/model_service/models/roundtable_default_models.dart';
 import 'package:creator_roundtable/pages/model_service/providers/model_service_providers.dart';
 import 'package:creator_roundtable/pages/model_service/services/model_catalog_loader.dart';
+import 'package:creator_roundtable/pages/model_service/services/model_service_store.dart';
+import 'package:creator_roundtable/pages/model_service/services/provider_model_fetcher.dart';
 import 'package:creator_roundtable/pages/model_service/services/roundtable_media_storage.dart';
+
+class _FakeModelFetcher extends ProviderModelFetcher {
+  _FakeModelFetcher(this._result);
+
+  final ProviderModelFetchResult _result;
+  int calls = 0;
+
+  @override
+  Future<ProviderModelFetchResult> fetch({
+    required AiEndpointType endpointType,
+    required String baseUrl,
+    required String apiKey,
+    Map<String, String> customHeaders = const <String, String>{},
+    String? catalogId,
+  }) async {
+    calls++;
+    return _result;
+  }
+}
+
+class _MemoryModelServiceStore extends ModelServiceStore {
+  List<AiProviderConfig> _providers = const <AiProviderConfig>[];
+  final Map<String, String> _keys = <String, String>{};
+
+  @override
+  Future<List<AiProviderConfig>> loadProviders() async => _providers;
+
+  @override
+  Future<void> saveProviders(List<AiProviderConfig> providers) async {
+    _providers = providers;
+  }
+
+  @override
+  Future<String?> getApiKey(String providerId) async => _keys[providerId];
+
+  @override
+  Future<void> setApiKey(String providerId, String apiKey) async {
+    _keys[providerId] = apiKey;
+  }
+}
 
 class _TestProvidersNotifier extends ModelProvidersNotifier {
   _TestProvidersNotifier(this._initial);
@@ -46,6 +88,20 @@ const _testCatalog = ModelCatalog(
       iconAssetPath: null,
       docsUrl: 'https://platform.deepseek.com/api-docs/',
       websiteUrl: 'https://platform.deepseek.com/',
+    ),
+    CatalogProviderEntry(
+      id: 'doubao',
+      name: '火山引擎',
+      endpointType: AiEndpointType.openaiCompatible,
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/v3/',
+      iconAssetPath: null,
+    ),
+    CatalogProviderEntry(
+      id: 'dashscope',
+      name: '阿里云百炼',
+      endpointType: AiEndpointType.openaiCompatible,
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/',
+      iconAssetPath: null,
     ),
     CatalogProviderEntry(
       id: 'openai',
@@ -148,6 +204,11 @@ void main() {
     expect(find.byKey(const ValueKey('roundtable-provider-tile-bb-1')),
         findsOneWidget);
     expect(find.byKey(const ValueKey('roundtable-provider-tile-ds-1')),
+        findsOneWidget);
+    expect(find.byKey(const ValueKey('roundtable-provider-tile-catalog:doubao')),
+        findsOneWidget);
+    expect(
+        find.byKey(const ValueKey('roundtable-provider-tile-catalog:dashscope')),
         findsOneWidget);
     expect(find.byKey(const ValueKey('roundtable-provider-tile-oa-1')),
         findsNothing);
@@ -325,7 +386,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('roundtable-defaults-nav-tile')));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('DeepSeek 暂不支持图片编辑'), findsOneWidget);
+    expect(find.textContaining('暂无可用生图模型'), findsOneWidget);
     await tester
         .tap(find.byKey(const ValueKey('roundtable-default-jump-portrait')));
     await tester.pumpAndSettle();
@@ -504,5 +565,49 @@ void main() {
     // Files stay untouched in customDir/creator-assets.
     expect(File('$expectedCustomPath/media/demo.mp4').existsSync(), isTrue);
     expect(File('${defaultDir.path}/media/demo.mp4').existsSync(), isFalse);
+  });
+
+  test('保存 API Key 时自动拉取模型列表并启用全部文本与生图模型', () async {
+    final store = _MemoryModelServiceStore();
+    await store.saveProviders(const [
+      AiProviderConfig(
+        id: 'bb-1',
+        name: 'BeeBridge',
+        catalogId: 'beebridge',
+        baseUrl: 'https://api.airick.cn/v1',
+        enabled: false,
+        models: [],
+      ),
+    ]);
+    final fetcher = _FakeModelFetcher(
+      const ProviderModelFetchResult.ok([
+        FetchedModel(modelId: 'gpt-5.6-sol', displayName: 'gpt-5.6-sol'),
+        FetchedModel(modelId: 'gpt-image-1.5', displayName: 'gpt-image-1.5'),
+        FetchedModel(modelId: 'gpt-image-2', displayName: 'gpt-image-2'),
+      ]),
+    );
+    final container = ProviderContainer(
+      overrides: [
+        modelCatalogProvider.overrideWith((_) async => _testCatalog),
+        modelServiceStoreProvider.overrideWithValue(store),
+        providerModelFetcherProvider.overrideWithValue(fetcher),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await container.read(modelProvidersProvider.future);
+    await container
+        .read(modelProvidersProvider.notifier)
+        .setApiKey('bb-1', 'sk-test-key');
+
+    expect(fetcher.calls, 1);
+    final updated = (await container.read(modelProvidersProvider.future))
+        .singleWhere((p) => p.id == 'bb-1');
+    expect(updated.enabled, isTrue);
+    expect(
+      updated.models.map((m) => m.modelId).toList(),
+      ['gpt-5.6-sol', 'gpt-image-1.5', 'gpt-image-2'],
+    );
+    expect(updated.models.every((m) => m.enabled), isTrue);
   });
 }

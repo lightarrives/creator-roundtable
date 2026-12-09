@@ -678,6 +678,8 @@ class _ProviderDetailPanelState extends ConsumerState<ProviderDetailPanel> {
     return switch (cid) {
       'beebridge' => '蜂桥 · 聚合网关',
       'deepseek' => 'DeepSeek 官方',
+      'doubao' => '火山方舟 · 豆包',
+      'dashscope' => '阿里云百炼 · 通义',
       _ => null,
     };
   }

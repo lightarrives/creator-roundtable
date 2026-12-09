@@ -25,8 +25,8 @@ import 'widgets/roundtable_media_storage_panel.dart';
 /// 「模型服务」是独立页面，和「设置」一样通过路由跳转打开，不用 Dialog 承载。
 ///
 /// 桌面端在同一个页面内左右分栏（服务商列表 / 详情）。
-/// 当 [roundtableOnly] 为 true 时，按博主圆桌限定模式仅允许配置蜂桥（BeeBridge）
-/// 与深度求索（DeepSeek），并提供 Cherry Studio 风格的「默认模型」配置入口。
+/// 当 [roundtableOnly] 为 true 时，按博主圆桌限定模式仅允许配置蜂桥（BeeBridge）、
+/// 深度求索（DeepSeek）、火山引擎与阿里云百炼，并提供 Cherry Studio 风格的「默认模型」配置入口。
 class ModelServicePage extends ConsumerWidget {
   const ModelServicePage({super.key, this.roundtableOnly = false});
 
@@ -663,7 +663,7 @@ class _EmptyDetailPlaceholder extends StatelessWidget {
   }
 }
 
-/// 博主圆桌限定侧栏：仅展示蜂桥（BeeBridge）与深度求索（DeepSeek）两个服务商，
+/// 博主圆桌限定侧栏：展示蜂桥、深度求索、火山引擎与阿里云百炼服务商，
 /// 下方提供 Cherry Studio 风格的「默认模型」入口，无自定义添加服务商入口。
 class _RoundtableModelServiceSidebar extends StatelessWidget {
   const _RoundtableModelServiceSidebar({

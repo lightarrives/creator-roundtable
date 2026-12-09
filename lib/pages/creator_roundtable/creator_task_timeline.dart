@@ -2,7 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:zhiban_ui/zhiban_ui.dart';
 
-enum CreatorTaskState { waiting, running, done, failed, paused }
+enum CreatorTaskState { waiting, running, done, failed, paused, warning }
 
 class CreatorTaskStep {
   const CreatorTaskStep(
@@ -74,6 +74,11 @@ class CreatorTaskTimeline extends StatelessWidget {
                               size: 15,
                               color: colors.onSurfaceVariant,
                             ),
+                          CreatorTaskState.warning => const Icon(
+                              CupertinoIcons.exclamationmark_triangle_fill,
+                              size: 15,
+                              color: Color(0xFFD97706),
+                            ),
                           CreatorTaskState.waiting => Icon(
                               CupertinoIcons.circle,
                               size: 11,
@@ -138,14 +143,40 @@ class CreatorTaskTimeline extends StatelessWidget {
                           if (step.message case final message?)
                             Padding(
                               padding: const EdgeInsets.only(top: 2),
-                              child: Text(
-                                message,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: step.state == CreatorTaskState.failed
-                                      ? colors.error
-                                      : colors.onSurfaceVariant,
-                                ),
-                              ),
+                              child: step.state == CreatorTaskState.warning
+                                  ? DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFFFFBEB),
+                                        borderRadius: BorderRadius.circular(7),
+                                        border: Border.all(
+                                          color: const Color(0xFFFCD34D),
+                                        ),
+                                      ),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 5,
+                                        ),
+                                        child: Text(
+                                          message,
+                                          style: theme.textTheme.bodySmall
+                                              ?.copyWith(
+                                            color: const Color(0xFF92400E),
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ),
+                                    )
+                                  : Text(
+                                      message,
+                                      style:
+                                          theme.textTheme.bodySmall?.copyWith(
+                                        color: step.state ==
+                                                CreatorTaskState.failed
+                                            ? colors.error
+                                            : colors.onSurfaceVariant,
+                                      ),
+                                    ),
                             ),
                           if (step.details case final details?)
                             UiAnimatedCollapse(

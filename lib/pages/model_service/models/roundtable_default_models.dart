@@ -10,6 +10,8 @@ import '../services/model_modality_classifier.dart';
 const List<String> kRoundtableAllowedCatalogIds = <String>[
   'beebridge',
   'deepseek',
+  'doubao',
+  'dashscope',
 ];
 
 bool isRoundtableAllowedCatalogId(String? catalogId) =>

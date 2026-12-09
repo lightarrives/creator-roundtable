@@ -31,6 +31,8 @@ import 'package:creator_roundtable/pages/creator_roundtable/services/douyin_crea
 import 'package:creator_roundtable/app/roundtable_app.dart';
 import 'package:creator_roundtable/pages/local_workspace/local_workspace_controller.dart';
 import 'package:creator_roundtable/pages/local_workspace/services/local_workspace_store.dart';
+import 'package:creator_roundtable/pages/local_workspace/services/local_model_client.dart';
+import 'package:creator_roundtable/pages/model_service/models/ai_endpoint_type.dart';
 import 'package:creator_roundtable/pages/model_service/models/ai_model_config.dart';
 import 'package:creator_roundtable/pages/model_service/models/ai_provider_config.dart';
 import 'package:creator_roundtable/pages/model_service/providers/model_service_providers.dart';
@@ -1135,7 +1137,7 @@ void main() {
   });
 
   testWidgets('完整分享文案可重试，提取短链并只导入当前作品', (tester) async {
-    final store = _ImportStore();
+    final store = _DistillableImportStore();
     const cover = 'https://example.com/douyin-preview.png';
     final adapter = _ImportAdapter(cover: cover);
     await open(
@@ -1469,7 +1471,7 @@ void main() {
     final png = File('assets/images/creator_roundtable_douyin.png')
         .copySync('${root.path}/portrait.png');
     final portraits = _RoundtablePortraitFixture(png);
-    final store = _ImportStore();
+    final store = _DistillableImportStore();
     final adapter =
         _ImportAdapter(avatar: 'https://p3.douyinpic.com/creator.png')
           ..reads = 1;
@@ -2829,7 +2831,7 @@ void main() {
     expect(find.text('展示席位  2 / 8'), findsOneWidget);
   });
 
-  testWidgets('展示席位支持取消、保存并在重新打开后恢复', (tester) async {
+  testWidgets('展示席位切换即时生效，关闭弹窗或重新打开后保持已保存状态', (tester) async {
     const creators = [
       {
         'id': 'a',
@@ -2851,20 +2853,13 @@ void main() {
       mediaDirectory: () async => root,
     );
     final settings = find.byKey(const ValueKey('roundtable-seat-settings'));
-    Future<void> select() async {
-      await tester.tap(settings);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('未展示'));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('已展示 1 / 8 席'), findsOneWidget);
-    }
-
-    await select();
-    await tester.tap(find.byTooltip('关闭'));
+    await tester.tap(settings);
     await tester.pumpAndSettle();
-    expect(find.text('展示席位  0 / 8'), findsOneWidget);
-    await select();
-    await tester.tap(find.text('完成'));
+    await tester.tap(find.text('未展示'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已展示 1 / 8 席'), findsOneWidget);
+    // 无需点击「完成」，直接关闭弹窗后变更已生效并持久化
+    await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
     expect(find.text('展示席位  1 / 8'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -3881,6 +3876,244 @@ void main() {
     expect(modelCalls, 1);
     expect(sentInstruction, defaultCreatorAssetPrompt(CreatorAssetKind.web));
   });
+
+  testWidgets('未配置生图模型时，导入日志明确提示暂未检测到生图模型并跳过，蒸馏完成后再次提示用户',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'creator_roundtable.model.v1': jsonEncode(['deepseek', 'deepseek-chat']),
+    });
+    final root = Directory.systemTemp.createTempSync('roundtable-no-img-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = _DistillableImportStore();
+    final adapter = _ImportAdapter(
+      avatar: 'https://p3.douyinpic.com/creator.png',
+      articleBody: '先核对原始收据，再确认已付费用。',
+    )..reads = 1;
+    final controller = LocalWorkspaceController(store);
+    await tester.binding.setSurfaceSize(const Size(1200, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        localWorkspaceProvider.overrideWith((ref) async => controller),
+        modelProvidersProvider.overrideWith(
+          () => _TextOnlyModels('https://api.deepseek.com'),
+        ),
+        modelCatalogProvider.overrideWith((_) async =>
+            const ModelCatalog(providers: [], modelsByProviderId: {})),
+        modelServiceStoreProvider
+            .overrideWithValue(_TextOnlyCredentials()),
+        creatorRoundtableModelClientProvider
+            .overrideWithValue(_FakeDistillModelClient()),
+        creatorAssetDirectoryProvider.overrideWithValue(() async => root),
+        creatorDouyinAdapterProvider.overrideWithValue(() => adapter),
+        creatorDouyinPagePauseProvider.overrideWithValue((_) => Duration.zero),
+        creatorDouyinMediaPauseProvider.overrideWithValue(() => Duration.zero),
+        creatorDouyinSessionProvider.overrideWithValue(() async => 'fixture'),
+      ],
+      child: const MaterialApp(
+        home: Scaffold(body: CreatorRoundtablePage()),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('关闭引导'));
+    await tester.pumpAndSettle();
+    await _openCreatorPanel(tester);
+    await tester.tap(find.text('+ 添加博主'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('roundtable-add-link')),
+      'https://v.douyin.com/QSOW49trZuA/',
+    );
+    await tester.tap(find.text('读取作品'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开始蒸馏'));
+
+    // 等待导入与蒸馏完整结束
+    for (var attempt = 0; attempt < 60; attempt++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(milliseconds: 20));
+      if (find.textContaining('蒸馏已完成：生成形象需要有生图模型').evaluate().isNotEmpty) {
+        break;
+      }
+    }
+
+    // 1. 蒸馏完成时底部提示再次提醒用户
+    expect(
+      find.text('蒸馏已完成：生成形象需要有生图模型，暂未检测到，暂未生成圆桌形象。'),
+      findsOneWidget,
+    );
+    // 2. 展示席位仍为 0 / 8
+    expect(find.text('展示席位  0 / 8'), findsOneWidget);
+    // 3. 关闭导入弹窗，打开博主详情日志可见明确的「暂未检测到生图模型并跳过」记录
+    if (find.text('完成').evaluate().isNotEmpty) {
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.text('单条导入博主').first);
+    await tester.pumpAndSettle();
+    if (find.text('查看日志').evaluate().isNotEmpty) {
+      await tester.tap(find.text('查看日志'));
+      await tester.pumpAndSettle();
+    }
+    expect(
+      find.textContaining('生成形象需要有生图模型，暂未检测到，已跳过'),
+      findsWidgets,
+    );
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _FakeDistillModelClient extends Fake implements LocalModelClient {
+  @override
+  Future<String> complete({
+    required AiProviderConfig provider,
+    required AiEndpointType protocol,
+    required String model,
+    required String apiKey,
+    required String system,
+    required List<Map<String, Object?>> messages,
+    CancelToken? cancelToken,
+  }) async {
+    final userContent = messages.map((m) => '${m['content'] ?? ''}').join('\n');
+    final evidenceId =
+        RegExp(r'"id"\s*:\s*"([^"]+)"').firstMatch(userContent)?.group(1) ??
+            'c1';
+    if (system.contains('supported')) {
+      return jsonEncode({'supported': [0]});
+    }
+    if (system.contains('主题') || system.contains('topic')) {
+      return jsonEncode({'topics': []});
+    }
+    if (system.contains('前置') || system.contains('precedence')) {
+      return jsonEncode({'edges': []});
+    }
+    return jsonEncode({
+      'methods': [
+        {
+          'problem': '费用核对流程',
+          'steps': [
+            {
+              'action': '先核对原始收据，再确认已付费用',
+              'evidence_ids': [evidenceId],
+            }
+          ],
+        }
+      ]
+    });
+  }
+}
+
+class _DistillableImportStore extends _ImportStore {
+  LocalRow? _expert;
+  LocalRow? _job;
+
+  @override
+  Future<void> failCreatorJob(String id, String error) async {}
+
+  @override
+  Future<LocalRow?> latestCreatorExpert(String creatorId) async => _expert;
+
+  @override
+  Future<List<LocalRow>> publishedCreatorExperts() async =>
+      _expert == null ? const [] : [_expert!];
+
+  @override
+  Future<LocalRow?> lastCreatorExpertJob(String creatorId) async => _job;
+
+  @override
+  Future<String> beginCreatorExpertJob(
+    String creatorId,
+    Map<String, Object> model,
+    List<Map<String, Object>> evidence, {
+    bool fromSync = false,
+    LocalRow? creatorIdentity,
+    bool queued = false,
+  }) async {
+    _job = {
+      'id': 'distill-job-1',
+      'status': queued ? 'queued' : 'running',
+      'model_snapshot': jsonEncode(model),
+      'source_snapshot': jsonEncode(evidence),
+      'request_payload': jsonEncode({
+        'creator_ids': [creatorId],
+        'trigger': fromSync ? 'work-sync' : 'manual',
+        'creator_identity': creatorIdentity,
+      }),
+      'result_payload': '{}',
+    };
+    return 'distill-job-1';
+  }
+
+  @override
+  Future<void> checkpointCreatorExpertJob(
+    String jobId,
+    int evidenceOffset,
+    int batch,
+    List<Map<String, Object>> acceptedMethods, {
+    int? reconciledBaseVersion,
+    List<Map<String, Object>>? reconciledMethods,
+  }) async {}
+
+  @override
+  Future<int> publishCreatorExpert({
+    required String creatorId,
+    required String jobId,
+    required List<Map<String, Object>> methods,
+    required List<Map<String, Object>> evidence,
+    Map<String, Object?>? skillProfile,
+    List<Map<String, Object>> graphTopics = const [],
+    List<Map<String, Object>>? graphPrecedence,
+    int? expectedBaseVersion,
+  }) async {
+    final nextVersion = (expectedBaseVersion ?? 0) + 1;
+    _expert = {
+      'id': 'expert-1',
+      'creator_id': creatorId,
+      'version': nextVersion,
+      'content': jsonEncode({'methods': methods, 'evidence': evidence}),
+      'skill_profile': jsonEncode(skillProfile ?? const {}),
+      'status': 'published',
+    };
+    _job = {...?_job, 'status': 'complete'};
+    return nextVersion;
+  }
+}
+
+class _TextOnlyModels extends ModelProvidersNotifier {
+  _TextOnlyModels(this._baseUrl);
+
+  final String _baseUrl;
+
+  @override
+  Future<List<AiProviderConfig>> build() async => [
+        AiProviderConfig(
+          id: 'deepseek',
+          name: '深度求索',
+          catalogId: 'deepseek',
+          baseUrl: _baseUrl,
+          enabled: true,
+          models: const [
+            AiModelConfig(
+              id: 'ds-chat',
+              modelId: 'deepseek-chat',
+              displayName: 'DeepSeek Chat',
+              enabled: true,
+            ),
+          ],
+        ),
+      ];
+}
+
+class _TextOnlyCredentials extends Fake implements ModelServiceStore {
+  @override
+  Future<bool> hasApiKey(String providerId) async => providerId == 'deepseek';
+
+  @override
+  Future<String?> getApiKey(String providerId) async =>
+      providerId == 'deepseek' ? 'sk-deepseek-test' : null;
 }
 
 class _DelayedProfileRefreshStore extends _ProfileImportStore {

@@ -1088,7 +1088,7 @@ class _SkillAssetCover extends StatelessWidget {
       );
 }
 
-enum CreatorSyncLogState { done, active, error }
+enum CreatorSyncLogState { done, active, warning, error }
 
 class CreatorSyncLogEntry {
   const CreatorSyncLogEntry({
@@ -1130,11 +1130,17 @@ class CreatorSyncLogEntry {
     final stateName = '${raw['state'] ?? ''}';
     var state = switch (stateName) {
       'active' => CreatorSyncLogState.active,
+      'warning' => CreatorSyncLogState.warning,
       'error' => CreatorSyncLogState.error,
       _ => CreatorSyncLogState.done,
     };
     if (settleActive && state == CreatorSyncLogState.active) {
       state = CreatorSyncLogState.done;
+    }
+    if (state == CreatorSyncLogState.done &&
+        tag == '形象' &&
+        (text.contains('暂未检测到') || text.contains('未启用图片模型'))) {
+      state = CreatorSyncLogState.warning;
     }
     return CreatorSyncLogEntry(
       time: time,
@@ -1384,6 +1390,13 @@ class CreatorSyncStatusBar extends StatelessWidget {
                               '…',
                               const Color(0xFF00859C),
                             ),
+                          CreatorSyncLogState.warning => (
+                              const Color(0xFFFEF3C7),
+                              const Color(0xFFB45309),
+                              const Color(0xFF92400E),
+                              '⚠',
+                              const Color(0xFFD97706),
+                            ),
                           CreatorSyncLogState.error => (
                               const Color(0xFFFDECEF),
                               const Color(0xFFB4233B),
@@ -1435,30 +1448,65 @@ class CreatorSyncStatusBar extends StatelessWidget {
                             ),
                             const SizedBox(width: 8),
                             Expanded(
-                              child: Text(
-                                entry.text,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: textColor,
-                                  fontWeight:
-                                      entry.state == CreatorSyncLogState.active
-                                          ? FontWeight.w600
-                                          : FontWeight.w400,
-                                ),
-                              ),
+                              child: entry.state == CreatorSyncLogState.warning
+                                  ? Text.rich(
+                                      TextSpan(
+                                        children: [
+                                          const WidgetSpan(
+                                            alignment:
+                                                PlaceholderAlignment.middle,
+                                            child: Padding(
+                                              padding: EdgeInsets.only(right: 5),
+                                              child: Icon(
+                                                CupertinoIcons
+                                                    .exclamationmark_triangle_fill,
+                                                size: 13.5,
+                                                color: Color(0xFFD97706),
+                                              ),
+                                            ),
+                                          ),
+                                          TextSpan(text: entry.text),
+                                        ],
+                                      ),
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: textColor,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    )
+                                  : Text(
+                                      entry.text,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: textColor,
+                                        fontWeight: entry.state ==
+                                                CreatorSyncLogState.active
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
+                                      ),
+                                    ),
                             ),
                             const SizedBox(width: 8),
                             SizedBox(
                               width: 16,
-                              child: Text(
-                                mark,
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: markColor,
-                                ),
-                              ),
+                              child: entry.state == CreatorSyncLogState.warning
+                                  ? Center(
+                                      child: Icon(
+                                        CupertinoIcons
+                                            .exclamationmark_triangle_fill,
+                                        size: 13.5,
+                                        color: markColor,
+                                      ),
+                                    )
+                                  : Text(
+                                      mark,
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: markColor,
+                                      ),
+                                    ),
                             ),
                           ],
                         );

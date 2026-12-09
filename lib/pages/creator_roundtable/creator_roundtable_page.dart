@@ -1933,6 +1933,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       if (creatorId == null || creatorId.isEmpty || !mounted) return;
       final logState = switch (state) {
         CreatorTaskState.running => CreatorSyncLogState.active,
+        CreatorTaskState.warning => CreatorSyncLogState.warning,
         CreatorTaskState.failed => CreatorSyncLogState.error,
         _ => CreatorSyncLogState.done,
       };
@@ -2122,8 +2123,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       ];
       if (automatic && choices.isEmpty) {
         onOutcome?.call(
-          CreatorTaskState.paused,
-          '未启用图片模型，已跳过形象生成（可在展示席位补充）。',
+          CreatorTaskState.warning,
+          '生成形象需要有生图模型，暂未检测到，已跳过（可在配置中启用生图模型后于展示席位补充）。',
         );
         return false;
       }
@@ -2134,8 +2135,14 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                   encodeRoundtableModelRef(choice.provider.id, choice.model) ==
                   defaultPortrait,
             );
-      final initialIndex =
-          choices.isEmpty ? null : (defaultIndex >= 0 ? defaultIndex : 0);
+      final preferredImageIndex = choices.indexWhere(
+        (choice) => choice.model.toLowerCase().contains('gpt-image'),
+      );
+      final initialIndex = choices.isEmpty
+          ? null
+          : (defaultIndex >= 0
+              ? defaultIndex
+              : (preferredImageIndex >= 0 ? preferredImageIndex : 0));
       final initialGender = creatorProfileGender(creator);
       int? selection = initialIndex;
       var selectedGender = initialGender;
@@ -2331,7 +2338,23 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       }
     }
     if (!mounted) return;
-    final saved = await showRoundtableDialog<List<String>>(
+    Future<void> persistSeats(List<String> next) async {
+      final snapshot = List<String>.of(next);
+      final previous = List<String>.of(_seatIds);
+      if (mounted) {
+        setState(() => _seatIds = snapshot);
+      }
+      final prefs = await SharedPreferences.getInstance();
+      final persisted = await prefs.setStringList(_seatsPreference, snapshot);
+      if (!mounted) return;
+      if (!persisted) {
+        setState(() => _seatIds = previous);
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(const SnackBar(content: Text('展示席位保存失败')));
+      }
+    }
+
+    await showRoundtableDialog<void>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, update) => ListenableBuilder(
@@ -2404,15 +2427,21 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                                   (isSeated ||
                                       (hasPortrait && occupied < limit));
                               void toggleSeat(bool on) {
+                                var changed = false;
                                 update(() {
                                   if (on && hasPortrait) {
                                     if (slot == -1 && targetSlot >= 0) {
                                       draft[targetSlot] = id;
+                                      changed = true;
                                     }
                                   } else if (slot >= 0) {
                                     draft[slot] = '';
+                                    changed = true;
                                   }
                                 });
+                                if (changed) {
+                                  unawaited(persistSeats(draft));
+                                }
                               }
 
                               return ListTile(
@@ -2449,6 +2478,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                                                   update(() {
                                                     draft[targetSlot] = id;
                                                   });
+                                                  unawaited(
+                                                      persistSeats(draft));
                                                 }
                                               },
                                         child: Text(generating
@@ -2509,7 +2540,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                       alignment: Alignment.centerRight,
                       child: FilledButton(
                         style: roundtablePrimaryButtonStyle(),
-                        onPressed: () => Navigator.pop(dialogContext, draft),
+                        onPressed: () => Navigator.pop(dialogContext),
                         child: const Text('完成'),
                       ),
                     ),
@@ -2521,16 +2552,6 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         ),
       ),
     );
-    if (saved == null || !mounted) return;
-    final prefs = await SharedPreferences.getInstance();
-    final persisted = await prefs.setStringList(_seatsPreference, saved);
-    if (!mounted) return;
-    if (persisted) {
-      setState(() => _seatIds = saved);
-    } else {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('展示席位保存失败')));
-    }
   }
 
   Widget _creatorRail(
@@ -4171,12 +4192,33 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             state: CreatorSyncLogState.done,
           );
         });
-        if (previous == null && !_seatIds.contains(id)) {
-          final profile = (await store.creatorProfiles())
-              .where((row) => row['id'] == id)
-              .firstOrNull;
-          if (mounted && profile != null) {
-            unawaited(_seatImportedCreator(profile));
+        if (!_seatIds.contains(id)) {
+          final providers = ref.read(modelProvidersProvider).value ??
+              const <AiProviderConfig>[];
+          final catalog = ref.read(modelCatalogProvider).value;
+          final hasImageModel = roundtablePortraitModelChoices(
+            providers,
+            catalog: catalog,
+          ).isNotEmpty;
+          if (!hasImageModel) {
+            const noImageHint =
+                '生成形象需要有生图模型，暂未检测到，已跳过（可在「配置」启用生图模型后于「展示席位」生成）。';
+            setState(() {
+              _appendCreatorSyncLog(
+                id,
+                '形象',
+                noImageHint,
+                state: CreatorSyncLogState.warning,
+              );
+            });
+            _showNotice('蒸馏已完成：生成形象需要有生图模型，暂未检测到，暂未生成圆桌形象。');
+          } else if (previous == null) {
+            final profile = (await store.creatorProfiles())
+                .where((row) => row['id'] == id)
+                .firstOrNull;
+            if (mounted && profile != null) {
+              unawaited(_seatImportedCreator(profile));
+            }
           }
         }
       }
