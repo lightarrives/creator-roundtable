@@ -29,7 +29,7 @@ class CreatorMediaTranscriber {
         message.startsWith('正在准备')) {
       return message;
     }
-    return '视频 $current/$total · $message';
+    return '正在转写第 $current/$total 个视频…';
   }
 
   Future<({int saved, int failed, String? failureReason})>
@@ -70,14 +70,19 @@ class CreatorMediaTranscriber {
     }
 
     final total = pending.length;
+    String? lastMessage;
     for (final (index, item) in pending.indexed) {
       if (_disposed) break;
       final work = item.work;
       try {
         final result = await transcribe(
           media: item.media.path,
-          progress: (message) =>
-              progress(formatBatchProgress(index + 1, total, message)),
+          progress: (message) {
+            final formatted = formatBatchProgress(index + 1, total, message);
+            if (formatted == lastMessage) return;
+            lastMessage = formatted;
+            progress(formatted);
+          },
         );
         if (_disposed) break;
         await store.saveCreatorTranscript(

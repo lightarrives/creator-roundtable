@@ -12,11 +12,13 @@ class CreatorSkillPreview extends StatefulWidget {
     super.key,
     required this.title,
     required this.content,
+    this.files,
     required this.onDownload,
   });
 
   final String title;
   final String content;
+  final Map<String, String>? files;
   final VoidCallback onDownload;
 
   @override
@@ -24,15 +26,28 @@ class CreatorSkillPreview extends StatefulWidget {
 }
 
 class _CreatorSkillPreviewState extends State<CreatorSkillPreview> {
-  late final _sections = _readSections(widget.content);
+  late final Map<String, String> _fileMap =
+      widget.files != null && widget.files!.isNotEmpty
+          ? widget.files!
+          : {'SKILL.md': widget.content};
+  late String _activeFile =
+      _fileMap.containsKey('SKILL.md') ? 'SKILL.md' : _fileMap.keys.first;
+  late List<({String title, String body})> _sections =
+      _readSections(_activeFile, _fileMap[_activeFile] ?? '');
   int _index = 0;
   int _zoom = 100;
 
-  List<({String title, String body})> _readSections(String content) {
-    final headings = {...CreatorAssetKind.skill.sections, '来源'};
+  List<({String title, String body})> _readSections(
+      String fileName, String content) {
+    final skillHeadings = {
+      ...CreatorAssetKind.skill.sections,
+      '参考文件',
+      '来源',
+    };
     final matches = RegExp(r'^##[ \t]+(.+?)[ \t]*$', multiLine: true)
         .allMatches(content)
-        .where((match) => headings.contains(match[1]))
+        .where((match) =>
+            fileName != 'SKILL.md' || skillHeadings.contains(match[1]))
         .toList();
     if (matches.isEmpty) return [(title: '全文', body: content)];
     return [
@@ -45,6 +60,14 @@ class _CreatorSkillPreviewState extends State<CreatorSkillPreview> {
               .trim(),
         ),
     ];
+  }
+
+  void _selectFile(String fileName) {
+    setState(() {
+      _activeFile = fileName;
+      _sections = _readSections(fileName, _fileMap[fileName] ?? '');
+      _index = 0;
+    });
   }
 
   void _select(int index) => setState(() => _index = index);
@@ -69,14 +92,29 @@ class _CreatorSkillPreviewState extends State<CreatorSkillPreview> {
               UiSheetHeader(
                 showCloseTooltip: false,
                 title: widget.title,
-                subtitle: '技能 · SKILL.md',
+                subtitle: '技能 · $_activeFile',
                 onClose: () => Navigator.pop(context),
               ),
+              if (_fileMap.length > 1) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final fileName in _fileMap.keys)
+                      ChoiceChip(
+                        label: Text(fileName),
+                        selected: fileName == _activeFile,
+                        onSelected: (_) => _selectFile(fileName),
+                      ),
+                  ],
+                ),
+              ],
               const Divider(),
               Expanded(
                 child: LayoutBuilder(builder: (context, constraints) {
                   final reader = SingleChildScrollView(
-                    key: ValueKey(_index),
+                    key: ValueKey('$_activeFile:$_index'),
                     padding: const EdgeInsets.all(14),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,

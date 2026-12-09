@@ -12,9 +12,14 @@ import 'package:creator_roundtable/pages/creator_roundtable/creator_roundtable_c
 import 'package:creator_roundtable/pages/local_workspace/services/local_workspace_store.dart';
 
 class _ChatStore extends Fake implements LocalWorkspaceStore {
-  _ChatStore({this.topics = const {}});
+  _ChatStore({this.topics = const {}, this.worksByCreator = const {}});
   final Map<String, String> topics;
+  final Map<String, List<LocalRow>> worksByCreator;
   final turns = <LocalRow>[];
+
+  @override
+  Future<List<LocalRow>> creatorWorks(String creatorId) async =>
+      worksByCreator[creatorId] ?? const [];
 
   @override
   Future<LocalRow?> latestCreatorExpert(String creatorId) async => {
@@ -512,5 +517,94 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('消息 c3'), findsOneWidget);
     expect(tester.widget<UiInputField>(compose).controller?.text, '较早对话的未发草稿');
+  });
+
+  testWidgets('引用标签按作品去重、展示标题且无悬停提示', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1050, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final store = _ChatStore(
+      worksByCreator: {
+        'expert': [
+          {'id': 'archived', 'title': '预算复核实战拆解'},
+        ],
+      },
+    );
+    store.turns.addAll([
+      {'role': 'user', 'content': '怎么核对预算？'},
+      {
+        'role': 'assistant',
+        'content': '先核对历史支出 [1]',
+        'expert_snapshot': jsonEncode({
+          'expert': {'id': 'expert', 'name': '预算博主', 'version': 2},
+        }),
+        'evidence': jsonEncode([
+          {
+            'id': 'source',
+            'work_id': 'archived',
+            'source_version': 4,
+            'start_ms': 15620,
+            'end_ms': 20100,
+            'text': '这里是逐字稿原句不应该直接当引用标题',
+            'url': 'https://www.douyin.com/video/1234567890123456789',
+          },
+          {
+            'id': 'source2',
+            'work_id': 'archived',
+            'source_version': 4,
+            'start_ms': 41000,
+            'end_ms': 47000,
+            'text': '同一作品的另一段应当在引用条中去重',
+            'url': 'https://www.douyin.com/video/1234567890123456789',
+          },
+        ]),
+      },
+    ]);
+    final session = RoundtableChatSession()..active = 'chat';
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: CreatorRoundtableChat(
+          store: store,
+          session: session,
+          creators: const [
+            {'id': 'expert', 'name': '预算博主'},
+          ],
+          resolveModel: (_) => throw StateError('本测试不调用模型'),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final citationPill = find.byKey(const ValueKey('roundtable-citation-pill-0'));
+    expect(citationPill, findsOneWidget);
+    expect(
+        find.byKey(const ValueKey('roundtable-citation-pill-1')), findsNothing);
+    expect(
+      find.ancestor(of: citationPill, matching: find.byType(Tooltip)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: citationPill, matching: find.byType(Tooltip)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: citationPill,
+        matching: find.text('《预算复核实战拆解》'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: citationPill,
+        matching: find.textContaining('00:16'),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: citationPill,
+        matching: find.textContaining('这里是逐字稿原句'),
+      ),
+      findsNothing,
+    );
   });
 }

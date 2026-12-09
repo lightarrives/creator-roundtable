@@ -1,6 +1,6 @@
 name: creator_roundtable
 description: 博主圆桌 · 本地博主知识蒸馏、圆桌专家问答与知识资产桌面应用
-version: 1.0.0+12
+version: 1.0.0+13
 publish_to: none
 
 environment:
@@ -35,6 +35,9 @@ dependencies:
   window_manager: ^0.5.1
   zhiban_ui:
     path: packages/zhiban_ui
+  media_kit: ^1.2.6
+  media_kit_video: ^2.0.1
+  media_kit_libs_video: ^1.0.7
 
 dependency_overrides:
   # pdf 3.11.x pins archive <4.1.0, while image 4.11.x requires archive >=4.1.

@@ -17,27 +17,197 @@ class RoundtableMediaStoragePanel extends ConsumerStatefulWidget {
       _RoundtableMediaStoragePanelState();
 }
 
+enum _MediaMigrationChoice { migrate, switchOnly, cancel }
+
 class _RoundtableMediaStoragePanelState
     extends ConsumerState<RoundtableMediaStoragePanel> {
   bool _busy = false;
   String? _error;
+  ({int completed, int total, String currentName})? _migrationProgress;
+
+  Future<_MediaMigrationChoice> _confirmMigration({
+    required RoundtableMediaInventory inventory,
+    required String targetPath,
+    required bool resetDefault,
+  }) async {
+    final scheme = Theme.of(context).colorScheme;
+    final choice = await showDialog<_MediaMigrationChoice>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('roundtable-media-migration-dialog'),
+        title: const Text('是否迁移旧媒体数据？'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '检测到旧存储位置共有 ${inventory.fileCount} 个文件'
+                '（共 ${formatMediaStorageBytes(inventory.totalBytes)}）。',
+                style: TextStyle(fontSize: 13.5, color: scheme.onSurface),
+              ),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: scheme.outlineVariant.withValues(alpha: 0.6),
+                  ),
+                ),
+                child: Text(
+                  '新位置：$targetPath',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                    height: 1.4,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                resetDefault
+                    ? '选择「全部迁移」会将旧目录中的作品原片、形象与资产全部移回默认目录；选择「仅切换位置」则保留原文件不动（旧作品仍可正常读取）。'
+                    : '选择「全部迁移」会将旧目录中的作品原片、形象与资产全部移动到新目录；选择「仅切换位置」则保留原文件不动（旧作品仍可正常读取）。',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: scheme.onSurfaceVariant,
+                  height: 1.45,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('roundtable-media-migration-cancel'),
+            onPressed: () => Navigator.of(dialogContext)
+                .pop(_MediaMigrationChoice.cancel),
+            child: const Text('取消'),
+          ),
+          OutlinedButton(
+            key: const ValueKey('roundtable-media-migration-switch-only'),
+            onPressed: () => Navigator.of(dialogContext)
+                .pop(_MediaMigrationChoice.switchOnly),
+            child: const Text('仅切换位置'),
+          ),
+          FilledButton(
+            key: const ValueKey('roundtable-media-migration-confirm'),
+            onPressed: () => Navigator.of(dialogContext)
+                .pop(_MediaMigrationChoice.migrate),
+            child: const Text('全部迁移'),
+          ),
+        ],
+      ),
+    );
+    return choice ?? _MediaMigrationChoice.cancel;
+  }
+
+  Future<void> _switchStoragePath(
+    RoundtableMediaStorage storage, {
+    required String targetPath,
+    required bool resetDefault,
+  }) async {
+    final normalizedTarget = resetDefault
+        ? RoundtableMediaStorage.normalizePath(storage.defaultPath)
+        : RoundtableMediaStorage.resolveCustomStoragePath(
+            targetPath,
+            storage.defaultPath,
+          );
+    if (normalizedTarget.isEmpty) return;
+    if (normalizedTarget == storage.effectivePath) {
+      BotToast.showText(text: '当前已是该媒体存储位置');
+      return;
+    }
+
+    final notifier = ref.read(roundtableMediaStorageProvider.notifier);
+    final inventory = await notifier.inspectMigratableData(
+      normalizedTarget,
+      resetDefault: resetDefault,
+    );
+    if (!mounted) return;
+
+    var migrate = false;
+    if (inventory.hasFiles) {
+      final choice = await _confirmMigration(
+        inventory: inventory,
+        targetPath: normalizedTarget,
+        resetDefault: resetDefault,
+      );
+      if (!mounted || choice == _MediaMigrationChoice.cancel) return;
+      migrate = choice == _MediaMigrationChoice.migrate;
+    }
+
+    if (migrate) {
+      setState(() {
+        _migrationProgress = (
+          completed: 0,
+          total: inventory.fileCount,
+          currentName: '',
+        );
+      });
+      final outcome = await notifier.migrateAndSwitchPath(
+        normalizedTarget,
+        resetDefault: resetDefault,
+        onProgress: (completed, total, currentName) {
+          if (!mounted) return;
+          setState(() {
+            _migrationProgress = (
+              completed: completed,
+              total: total,
+              currentName: currentName,
+            );
+          });
+        },
+      );
+      if (!mounted) return;
+      final m = outcome.migration;
+      if (m.failedFiles > 0) {
+        setState(() {
+          _error =
+              '已迁移 ${m.movedFiles} 个文件，有 ${m.failedFiles} 个文件迁移失败（已保留在旧目录中仍可读取）。';
+        });
+        BotToast.showText(text: '部分文件迁移失败，旧文件已保留');
+      } else {
+        final summary = m.skippedFiles > 0
+            ? '已迁移 ${m.movedFiles} 个文件（跳过 ${m.skippedFiles} 个同名文件）'
+            : '已迁移 ${m.movedFiles} 个文件（${formatMediaStorageBytes(m.movedBytes)}）';
+        BotToast.showText(text: summary);
+      }
+      return;
+    }
+
+    final updated = resetDefault
+        ? await notifier.resetToDefault()
+        : await notifier.setCustomPath(normalizedTarget);
+    if (!mounted) return;
+    BotToast.showText(
+      text: resetDefault
+          ? '已恢复默认媒体存储位置'
+          : (updated.isCustom ? '已更新媒体存储位置' : '已设为默认媒体存储位置'),
+    );
+  }
 
   Future<void> _pickDirectory(RoundtableMediaStorage storage) async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
+      _migrationProgress = null;
     });
     try {
       final pick = ref.read(roundtableDirectoryPickerProvider);
       final picked = await pick(initialDirectory: storage.effectivePath);
       if (!mounted || picked == null || picked.trim().isEmpty) return;
-      final updated = await ref
-          .read(roundtableMediaStorageProvider.notifier)
-          .setCustomPath(picked);
-      if (!mounted) return;
-      BotToast.showText(
-        text: updated.isCustom ? '已更新媒体存储位置' : '已设为默认媒体存储位置',
+      await _switchStoragePath(
+        storage,
+        targetPath: picked,
+        resetDefault: false,
       );
     } on FormatException catch (error) {
       if (mounted) setState(() => _error = error.message);
@@ -46,24 +216,39 @@ class _RoundtableMediaStoragePanelState
         setState(() => _error = '无法切换存储目录，请检查文件夹权限后重试。');
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _migrationProgress = null;
+        });
+      }
     }
   }
 
-  Future<void> _resetToDefault() async {
+  Future<void> _resetToDefault(RoundtableMediaStorage storage) async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
+      _migrationProgress = null;
     });
     try {
-      await ref.read(roundtableMediaStorageProvider.notifier).resetToDefault();
-      if (!mounted) return;
-      BotToast.showText(text: '已恢复默认媒体存储位置');
+      await _switchStoragePath(
+        storage,
+        targetPath: storage.defaultPath,
+        resetDefault: true,
+      );
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _error = error.message);
     } catch (_) {
       if (mounted) setState(() => _error = '恢复默认位置失败，请重试。');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _migrationProgress = null;
+        });
+      }
     }
   }
 
@@ -245,6 +430,29 @@ class _RoundtableMediaStoragePanelState
                           ],
                         ),
                       ),
+                      if (_migrationProgress case final progress?) ...[
+                        const SizedBox(height: 12),
+                        LinearProgressIndicator(
+                          value: progress.total > 0
+                              ? (progress.completed / progress.total)
+                                  .clamp(0.0, 1.0)
+                              : null,
+                          minHeight: 5,
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          progress.currentName.isEmpty
+                              ? '正在迁移媒体数据（${progress.completed} / ${progress.total}）…'
+                              : '正在迁移（${progress.completed} / ${progress.total}）：${progress.currentName}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                       if (_error case final error?) ...[
                         const SizedBox(height: 10),
                         Text(
@@ -290,7 +498,9 @@ class _RoundtableMediaStoragePanelState
                               key: const ValueKey(
                                 'roundtable-media-storage-reset',
                               ),
-                              onPressed: _busy ? null : _resetToDefault,
+                              onPressed: _busy
+                                  ? null
+                                  : () => _resetToDefault(storage),
                               child: const Text('恢复默认'),
                             ),
                         ],

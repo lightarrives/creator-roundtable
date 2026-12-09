@@ -29,11 +29,12 @@ class LocalWorkspaceStore {
         '${(await getApplicationSupportDirectory()).path}/community_workspace_v1.db';
     final database = await (factory ?? databaseFactory).openDatabase(location,
         options: OpenDatabaseOptions(
-          version: 9,
+          version: 10,
           onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
           onUpgrade: (db, oldVersion, newVersion) async {
             if (oldVersion < 8) await _createCreatorRoundtableTables(db);
             if (oldVersion < 9) await _createCreatorWorkLinks(db);
+            if (oldVersion < 10) await _createCreatorActivityLogs(db);
             if (oldVersion < 7) await _createTaskTables(db);
             if (oldVersion < 6) {
               await db.execute(
@@ -66,6 +67,7 @@ class LocalWorkspaceStore {
             await _createTaskTables(db);
             await _createCreatorRoundtableTables(db);
             await _createCreatorWorkLinks(db);
+            await _createCreatorActivityLogs(db);
             await db.execute(
                 'CREATE TABLE employees (id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, skills TEXT NOT NULL, created INTEGER NOT NULL)');
             await db.execute(
@@ -89,6 +91,11 @@ class LocalWorkspaceStore {
           'CREATE TABLE IF NOT EXISTS community_catalog (id INTEGER PRIMARY KEY, body TEXT NOT NULL)');
       await txn.execute(
           'CREATE TABLE IF NOT EXISTS community_skill_packages (id TEXT PRIMARY KEY, body TEXT NOT NULL)');
+      await txn.execute('''CREATE TABLE IF NOT EXISTS creator_activity_logs (
+        creator_id TEXT PRIMARY KEY REFERENCES creator_profiles(id) ON DELETE CASCADE,
+        logs TEXT NOT NULL DEFAULT '[]',
+        updated INTEGER NOT NULL
+      )''');
       // Old catalog rows remain available to employee bindings, never the market.
       await txn.update('skills', {'listed': 0});
       await txn.update('skills', {'icon_url': ''},
@@ -133,6 +140,14 @@ class LocalWorkspaceStore {
           whereArgs: ['running']);
     });
     return store;
+  }
+
+  static Future<void> _createCreatorActivityLogs(Database db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS creator_activity_logs (
+      creator_id TEXT PRIMARY KEY REFERENCES creator_profiles(id) ON DELETE CASCADE,
+      logs TEXT NOT NULL DEFAULT '[]',
+      updated INTEGER NOT NULL
+    )''');
   }
 
   static Future<void> _createTaskTables(Database db) async {
@@ -1060,10 +1075,10 @@ class LocalWorkspaceStore {
         'updated': DateTime.now().millisecondsSinceEpoch
       },
       where:
-          "id = ? AND kind = ? AND status = 'running' AND stage = 'generate_review'",
+          "id = ? AND kind = ? AND status = 'running' AND stage IN ('generate_review', 'review')",
       whereArgs: [id, 'asset-$kind'],
     );
-    if (changed != 1) throw StateError('任务已经结束，无法保存待复核草稿。');
+    if (changed != 1) throw StateError('任务已经结束，无法保存当前内容。');
   }
 
   Future<void> rejectCreatorAssetCandidate(String id, String kind) async {
@@ -1236,6 +1251,76 @@ class LocalWorkspaceStore {
       'created': DateTime.now().millisecondsSinceEpoch,
     });
     return id;
+  }
+
+  Future<void> saveCreatorActivityLogs(
+    String creatorId,
+    List<Map<String, Object?>> logs, {
+    int maxEntries = 200,
+  }) async {
+    if (creatorId.isEmpty) return;
+    final trimmed = logs.length > maxEntries
+        ? logs.sublist(logs.length - maxEntries)
+        : logs;
+    try {
+      await db.insert(
+        'creator_activity_logs',
+        {
+          'creator_id': creatorId,
+          'logs': jsonEncode(trimmed),
+          'updated': DateTime.now().millisecondsSinceEpoch,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } on DatabaseException {
+      // Ignore late writes if the creator profile was deleted concurrently.
+    }
+  }
+
+  Future<List<Map<String, Object?>>> loadCreatorActivityLogs(
+      String creatorId) async {
+    final rows = await db.query(
+      'creator_activity_logs',
+      columns: ['logs'],
+      where: 'creator_id = ?',
+      whereArgs: [creatorId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return const [];
+    return _decodeActivityLogs(rows.first['logs'] as String?);
+  }
+
+  Future<Map<String, List<Map<String, Object?>>>>
+      loadAllCreatorActivityLogs() async {
+    final rows = await db.query(
+      'creator_activity_logs',
+      columns: ['creator_id', 'logs'],
+    );
+    final result = <String, List<Map<String, Object?>>>{};
+    for (final row in rows) {
+      final creatorId = row['creator_id'] as String?;
+      if (creatorId == null || creatorId.isEmpty) continue;
+      final parsed = _decodeActivityLogs(row['logs'] as String?);
+      if (parsed.isNotEmpty) {
+        result[creatorId] = parsed;
+      }
+    }
+    return result;
+  }
+
+  static List<Map<String, Object?>> _decodeActivityLogs(String? raw) {
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return [
+        for (final item in decoded)
+          if (item is Map)
+            item.map((key, value) => MapEntry('$key', value as Object?)),
+      ];
+    } catch (_) {
+      return const [];
+    }
   }
 
   Future<void> finishMessage(String id, String content, String status,

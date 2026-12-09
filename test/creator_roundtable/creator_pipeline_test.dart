@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:creator_roundtable/pages/creator_roundtable/creator_roundtable_style.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_expert_workflow.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_graph_topics.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_subtitles.dart';
@@ -305,7 +306,10 @@ void main() {
       resumeOffset: 1,
       resumeBatch: 1,
       acceptedMethods: const [],
-      onBatch: batches.add,
+      onBatch: (current, total) {
+        expect(total, 1);
+        batches.add(current);
+      },
     );
     expect(calls, 2);
     expect(batches, [1]);
@@ -605,6 +609,43 @@ void main() {
         }),
         throwsA(isA<CreatorWorkflowException>()));
   });
+  test('creatorEvidence records work titles and hydrateEvidenceTitles backfills missing ones',
+      () {
+    final works = [
+      {
+        'id': 'w1',
+        'title': '  预算复核三步法  ',
+        'source_version': 2,
+        'source_url': 'https://www.douyin.com/video/123',
+        'metadata': jsonEncode({
+          'transcript_cues': [
+            {'start_ms': 15620, 'end_ms': 20100, 'text': '逐字稿句子一'},
+          ],
+          'images': ['img0.png'],
+          'image_ocr': {
+            '0': {'image': 'img0.png', 'text': '图上文字'},
+          },
+          'article_body': '正文段落',
+        }),
+      },
+    ];
+    final evidence = creatorEvidence(works);
+    expect(evidence, hasLength(3));
+    expect(evidence.every((e) => e['title'] == '预算复核三步法'), isTrue);
+
+    final legacyJson = jsonEncode([
+      {'id': 'w1:2:0', 'work_id': 'w1', 'text': '逐字稿句子一'},
+      {'id': 'other', 'work_id': 'w2', 'text': '无标题作品'},
+    ]);
+    expect(evidenceNeedsTitleHydration(legacyJson), isTrue);
+    expect(evidenceNeedsTitleHydration(jsonEncode(evidence)), isFalse);
+    final hydrated = jsonDecode(
+      hydrateEvidenceTitles(legacyJson, creatorWorkTitleMap(works)),
+    ) as List;
+    expect(hydrated[0]['title'], '预算复核三步法');
+    expect((hydrated[1] as Map).containsKey('title'), isFalse);
+  });
+
   test('SRT and WebVTT preserve time ranges and cue text', () {
     final srt = parseCreatorSubtitles(
         '\uFEFF1\r\n00:00:01,020 --> 00:00:04,100\r\n第一行\r\n第二行\r\n');
@@ -613,6 +654,9 @@ void main() {
         'WEBVTT\n\nNOTE comment\n\ncue\n00:00.400 --> 00:01.500 align:start\n你好');
     expect(vtt.single, (startMs: 400, endMs: 1500, text: '你好'));
     expect(creatorTimecode(3601020), '01:00:01.020');
+    final zeroDuration = parseCreatorSubtitles(
+        '38\n00:00:56,200 --> 00:00:56,200\n所以画不好的\n');
+    expect(zeroDuration.single, (startMs: 56200, endMs: 56200, text: '所以画不好的'));
   });
 
   test('invalid, empty or reversed cues are rejected', () {
@@ -1094,6 +1138,127 @@ void main() {
         result.map((m) => m['problem']),
         unorderedEquals(['看现金流与估值', '最小原型验证']),
       );
+    });
+
+    test('distills strictly per work_id and reports current/total work count',
+        () async {
+      final evidence = <Map<String, Object>>[
+        {'id': 'w1:1:cue:0', 'work_id': 'w1', 'text': '作品一第一句：先算现金流。'},
+        {'id': 'w1:1:cue:1', 'work_id': 'w1', 'text': '作品一第二句：再看毛利率。'},
+        {'id': 'w2:1:cue:0', 'work_id': 'w2', 'text': '作品二：先做最小原型验证。'},
+        {'id': 'w3:1:cue:0', 'work_id': 'w3', 'text': '作品三：复盘用户留存率。'},
+      ];
+      final seenWorks = <List<Object?>>[];
+      final progress = <(int, int)>[];
+      final result = await buildCreatorMethods(
+        evidence,
+        (_, input) async {
+          if (input is List) {
+            seenWorks.add(
+              input.map((e) => (e as Map)['work_id']).toList(),
+            );
+            final firstId = (input.first as Map)['id'] as String;
+            final workId = (input.first as Map)['work_id'] as String;
+            return jsonEncode({
+              'methods': [
+                {
+                  'problem': '方法-$workId',
+                  'applies_when': '通用场景',
+                  'limits': '需结合数据',
+                  'steps': [
+                    {
+                      'action': '执行-$workId',
+                      'evidence_ids': [firstId],
+                    },
+                  ],
+                },
+              ],
+            });
+          }
+          return '{"supported":[0]}';
+        },
+        onBatch: (current, total) => progress.add((current, total)),
+      );
+      expect(seenWorks, [
+        ['w1', 'w1'],
+        ['w2'],
+        ['w3'],
+      ]);
+      expect(progress, [(1, 3), (2, 3), (3, 3)]);
+      expect(result.map((m) => m['problem']), ['方法-w1', '方法-w2', '方法-w3']);
+    });
+
+    test('buildCreatorMethods reports sub-step stages including review and retry',
+        () async {
+      final evidence = [
+        {'id': 'e1', 'work_id': 'w1', 'title': '作品1', 'text': '核心方法步骤'},
+      ];
+      final stages = <String>[];
+      var extractCalls = 0;
+      final result = await buildCreatorMethods(
+        evidence,
+        (_, input) async {
+          if (input is List) {
+            extractCalls++;
+            if (extractCalls == 1) return 'not json';
+            return jsonEncode({
+              'methods': [
+                {
+                  'problem': '核心方法',
+                  'applies_when': '通用场景',
+                  'limits': '无',
+                  'steps': [
+                    {
+                      'action': '执行步骤',
+                      'evidence_ids': ['e1'],
+                    },
+                  ],
+                },
+              ],
+            });
+          }
+          return '{"supported":[0]}';
+        },
+        onStage: stages.add,
+      );
+      expect(result, hasLength(1));
+      expect(stages, [
+        '正在蒸馏第 1/1 个作品：提炼核心方法…',
+        '正在蒸馏第 1/1 个作品：重试提炼（第 2/3 次）…',
+        '正在蒸馏第 1/1 个作品：核对 1 条候选方法…',
+      ]);
+    });
+
+    test('appendCreatorSyncLogEntry isolates portrait lane from main pipeline',
+        () {
+      final logs = <CreatorSyncLogEntry>[];
+      appendCreatorSyncLogEntry(
+        logs,
+        time: '14:24:58',
+        tag: '蒸馏',
+        text: '正在蒸馏第 1/1 个作品：提炼核心方法…',
+        state: CreatorSyncLogState.active,
+      );
+      appendCreatorSyncLogEntry(
+        logs,
+        time: '14:25:08',
+        tag: '形象',
+        text: '圆桌形象已生成，已安排第 7 席。',
+        state: CreatorSyncLogState.done,
+      );
+      expect(logs[0].state, CreatorSyncLogState.active);
+      expect(logs[1].state, CreatorSyncLogState.done);
+
+      appendCreatorSyncLogEntry(
+        logs,
+        time: '14:26:10',
+        tag: '蒸馏',
+        text: '正在蒸馏第 1/1 个作品：核对 1 条候选方法…',
+        state: CreatorSyncLogState.active,
+      );
+      expect(logs[0].state, CreatorSyncLogState.done);
+      expect(logs[1].state, CreatorSyncLogState.done);
+      expect(logs[2].state, CreatorSyncLogState.active);
     });
   });
 }

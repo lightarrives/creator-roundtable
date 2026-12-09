@@ -379,14 +379,15 @@ void main() {
         .tap(find.byKey(const ValueKey('roundtable-media-storage-pick')));
     await tester.pumpAndSettle();
 
+    final expectedCustomPath = '${customDir.path}/creator-assets';
     expect(find.text('已自定义'), findsOneWidget);
-    expect(find.text(customDir.path), findsOneWidget);
+    expect(find.text(expectedCustomPath), findsOneWidget);
     expect(find.byKey(const ValueKey('roundtable-media-storage-reset')),
         findsOneWidget);
     final prefs = await SharedPreferences.getInstance();
     expect(
       prefs.getString('creator_roundtable.media_storage_dir.v1'),
-      customDir.path,
+      expectedCustomPath,
     );
 
     await tester
@@ -401,7 +402,107 @@ void main() {
     );
     expect(
       prefs.getStringList('creator_roundtable.media_storage_history.v1'),
-      contains(customDir.path),
+      contains(expectedCustomPath),
     );
+  });
+
+  testWidgets('修改媒体存储位置时旧目录有数据会提示迁移，支持全部迁移与仅切换位置',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final root = Directory.systemTemp.createTempSync('roundtable-media-mig-');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final defaultDir = Directory('${root.path}/default-assets')..createSync();
+    final customDir = Directory('${root.path}/custom-media')..createSync();
+
+    // Seed old media & portrait files in defaultDir, plus an unrelated user folder.
+    final oldVideo = File('${defaultDir.path}/media/demo.mp4')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync(List<int>.filled(4096, 7));
+    final oldPortrait = File('${defaultDir.path}/seat-portraits/p1.png')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync(List<int>.filled(1024, 3));
+    final unrelatedUserFile = File('${defaultDir.path}/MyProject/readme.md')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('do not touch');
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          modelCatalogProvider.overrideWith((_) async => _testCatalog),
+          modelProvidersProvider
+              .overrideWith(() => _TestProvidersNotifier(const [])),
+          roundtableDefaultMediaDirProvider
+              .overrideWithValue(() async => defaultDir),
+          roundtableDirectoryPickerProvider.overrideWithValue(
+            ({String? initialDirectory}) async => customDir.path,
+          ),
+        ],
+        child: MaterialApp(
+          builder: BotToastInit(),
+          home: const ModelServicePage(roundtableOnly: true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester
+        .tap(find.byKey(const ValueKey('roundtable-media-storage-nav-tile')));
+    await tester.pumpAndSettle();
+
+    // Pick custom directory -> migration dialog appears.
+    await tester
+        .tap(find.byKey(const ValueKey('roundtable-media-storage-pick')));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('roundtable-media-migration-dialog')),
+        findsOneWidget);
+    expect(find.textContaining('共有 2 个文件'), findsOneWidget);
+
+    // Choose "全部迁移".
+    await tester
+        .tap(find.byKey(const ValueKey('roundtable-media-migration-confirm')));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 100)),
+    );
+    await tester.pumpAndSettle();
+
+    final expectedCustomPath = '${customDir.path}/creator-assets';
+    expect(find.text('已自定义'), findsOneWidget);
+    expect(find.text(expectedCustomPath), findsOneWidget);
+    expect(oldVideo.existsSync(), isFalse);
+    expect(oldPortrait.existsSync(), isFalse);
+    // Unrelated user files must never be scanned or moved.
+    expect(unrelatedUserFile.existsSync(), isTrue);
+    expect(File('$expectedCustomPath/media/demo.mp4').existsSync(), isTrue);
+    expect(File('$expectedCustomPath/media/demo.mp4').lengthSync(), 4096);
+    expect(File('$expectedCustomPath/seat-portraits/p1.png').existsSync(),
+        isTrue);
+
+    // Reset to default -> dialog appears again -> choose "仅切换位置".
+    await tester
+        .tap(find.byKey(const ValueKey('roundtable-media-storage-reset')));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('roundtable-media-migration-dialog')),
+        findsOneWidget);
+    await tester.tap(
+        find.byKey(const ValueKey('roundtable-media-migration-switch-only')));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('默认位置'), findsOneWidget);
+    // Files stay untouched in customDir/creator-assets.
+    expect(File('$expectedCustomPath/media/demo.mp4').existsSync(), isTrue);
+    expect(File('${defaultDir.path}/media/demo.mp4').existsSync(), isFalse);
   });
 }

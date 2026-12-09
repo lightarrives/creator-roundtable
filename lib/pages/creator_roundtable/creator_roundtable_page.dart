@@ -18,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:creator_roundtable/pages/preview/attachment_preview_panel.dart';
 import 'package:creator_roundtable/pages/preview/attachment_preview_target.dart';
+import 'package:creator_roundtable/pages/preview/native_media_player_panel.dart';
 import 'package:creator_roundtable/pages/local_workspace/local_model_picker.dart';
 import 'package:creator_roundtable/pages/local_workspace/local_workspace_controller.dart';
 import 'package:creator_roundtable/config/client_assets.dart';
@@ -215,6 +216,7 @@ bool _isMissingMaterialError(String errorText) =>
     errorText.contains('可引用的内容') ||
     errorText.contains('图片文字') ||
     errorText.contains('补充作品') ||
+    errorText.contains('缺少有效作品内容') ||
     errorText.contains('缺少有效作品证据');
 
 bool _isMissingModelError(String errorText) =>
@@ -222,6 +224,30 @@ bool _isMissingModelError(String errorText) =>
     errorText.contains('模型配置') ||
     errorText.contains('模型已停用') ||
     errorText.contains('配置可用模型');
+
+({String label, _CreatorRailTone tone, String actionLabel})
+    _failedDistillRailStatus(String errorText) {
+  final trimmed = errorText.trim();
+  if (_isMissingMaterialError(trimmed)) {
+    return (
+      label: '待补充素材',
+      tone: _CreatorRailTone.warning,
+      actionLabel: '去查看',
+    );
+  }
+  if (_isMissingModelError(trimmed)) {
+    return (
+      label: '需配置模型',
+      tone: _CreatorRailTone.error,
+      actionLabel: '去查看',
+    );
+  }
+  return (
+    label: '蒸馏失败',
+    tone: _CreatorRailTone.error,
+    actionLabel: '查看原因',
+  );
+}
 
 class CreatorRoundtablePage extends ConsumerStatefulWidget {
   const CreatorRoundtablePage({
@@ -283,6 +309,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   final _syncFailures = <String, _CreatorSyncFailure>{};
   final _syncLogs = <String, List<CreatorSyncLogEntry>>{};
   final _syncLogsOpen = <String>{};
+  final _syncLogSaveTimers = <String, Timer>{};
+  LocalWorkspaceStore? _loadedSyncLogsStore;
   final _openSyncDialogs = <String>{};
   final _runningSyncs = <String, _CreatorSyncRun>{};
   final _syncKnowledgeRequests = <String, Object>{};
@@ -318,6 +346,15 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
 
   @override
   void dispose() {
+    for (final entry in _syncLogSaveTimers.entries) {
+      entry.value.cancel();
+      final logs = _syncLogs[entry.key];
+      final store = _loadedSyncLogsStore;
+      if (store != null && logs != null && logs.isNotEmpty) {
+        unawaited(_persistCreatorLogsNow(store, entry.key, logs));
+      }
+    }
+    _syncLogSaveTimers.clear();
     _transcriber?.dispose();
     for (final cancel in _expertCancels.values) {
       cancel.cancel();
@@ -831,7 +868,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           selectedModel == null ||
           _expertCancels.containsKey(saved.creatorId)) {
         final message = evidence.isEmpty
-            ? '专家待补充作品。请先转写归档媒体、导入字幕或补充图文证据。'
+            ? '专家待补充作品。请先转写归档媒体、导入字幕或补充图文内容。'
             : selectedModel == null
                 ? '作品已保存。请先前往「配置」配置可用模型，再回详情继续生成。'
                 : '该博主已在蒸馏中，可在博主详情查看进度。';
@@ -912,10 +949,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       ref.read(creatorDouyinAdapterProvider)(),
       latest: null,
     );
-    final existingLogs = _syncLogs[creatorId];
-    if (existingLogs != null && existingLogs.isNotEmpty) {
-      run.logs.addAll(existingLogs);
-    }
+    _attachCreatorSyncRunLogs(creatorId, run);
     setState(() {
       _runningSyncs[creatorId] = run;
       _syncFailures.remove(creatorId);
@@ -1118,6 +1152,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     final defaultModels = ref.watch(roundtableDefaultModelsProvider).value ??
         const RoundtableDefaultModels();
     final store = workspace.value?.store;
+    if (store != null && !identical(_loadedSyncLogsStore, store)) {
+      _loadedSyncLogsStore = store;
+      unawaited(_hydrateSyncLogs(store));
+    }
     if (store != null &&
         providers.hasValue &&
         !identical(_checkedExpertQueue, store)) {
@@ -2833,15 +2871,15 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               onAction: onOpenDetail,
             );
           }
+          final busy = _expertCancels.containsKey(id) ||
+              _importingSubtitles ||
+              _mediaJobs.containsKey(id) ||
+              _runningSyncs.containsKey(id) ||
+              _openSyncDialogs.contains(id);
           if (task != null && status == 'interrupted') {
-            final busy = _expertCancels.containsKey(id) ||
-                _importingSubtitles ||
-                _mediaJobs.containsKey(id) ||
-                _runningSyncs.containsKey(id) ||
-                _openSyncDialogs.contains(id);
             return buildGroupedStatus(
-              label: '蒸馏未完成',
-              tone: _CreatorRailTone.error,
+              label: '已暂停',
+              tone: _CreatorRailTone.warning,
               actionLabel: '继续蒸馏',
               onAction: busy
                   ? null
@@ -2850,12 +2888,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             );
           }
           if (task != null && status == 'failed') {
-            final errorText = '${task['error'] ?? ''}'.trim();
-            final (label, tone, actionLabel) = _isMissingMaterialError(errorText)
-                ? ('待补充素材', _CreatorRailTone.warning, '去查看')
-                : _isMissingModelError(errorText)
-                    ? ('需配置模型', _CreatorRailTone.error, '去查看')
-                    : ('蒸馏失败', _CreatorRailTone.error, '查看原因');
+            final (:label, :tone, :actionLabel) =
+                _failedDistillRailStatus('${task['error'] ?? ''}');
             return buildGroupedStatus(
               label: label,
               tone: tone,
@@ -2873,10 +2907,13 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           }
           if (state.expert == null) {
             return buildGroupedStatus(
-              label: '未蒸馏',
+              label: '已暂停',
               tone: _CreatorRailTone.warning,
-              actionLabel: '去蒸馏',
-              onAction: onOpenDetail,
+              actionLabel: '继续蒸馏',
+              onAction: busy
+                  ? null
+                  : () => unawaited(
+                      _resumeCreatorFromList(store, creator, null, model)),
             );
           }
           return tile;
@@ -2932,6 +2969,15 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         builder: (context, value, _) {
           final portraitActive =
               value.portrait?.state == CreatorTaskState.running;
+          final failedStatus = value.stage == CreatorImportStage.failed
+              ? (value.activeStage == CreatorImportStage.analyzing
+                  ? _failedDistillRailStatus(value.message)
+                  : (
+                      label: '处理未完成',
+                      tone: _CreatorRailTone.error,
+                      actionLabel: '查看原因',
+                    ))
+              : null;
           final importLabel = switch (value.stage) {
             CreatorImportStage.saving =>
               portraitActive ? '保存中 · 生成形象中' : '保存中',
@@ -2943,17 +2989,13 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               portraitActive ? '蒸馏中 · 生成形象中' : '蒸馏中',
             CreatorImportStage.saved || CreatorImportStage.published =>
               portraitActive ? '生成形象中' : null,
-            CreatorImportStage.failed =>
-              value.activeStage == CreatorImportStage.analyzing
-                  ? '蒸馏失败'
-                  : '处理未完成',
+            CreatorImportStage.failed => failedStatus!.label,
           };
           if (importLabel != null) {
-            final isError = value.stage == CreatorImportStage.failed;
             return buildGroupedStatus(
               label: importLabel,
-              tone: isError ? _CreatorRailTone.error : _CreatorRailTone.running,
-              actionLabel: isError ? '查看原因' : '查看进度',
+              tone: failedStatus?.tone ?? _CreatorRailTone.running,
+              actionLabel: failedStatus?.actionLabel ?? '查看进度',
               onAction: onOpenDetail,
             );
           }
@@ -3398,7 +3440,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         if (canResume) {
           final hasCheckpoint = _hasDistillCheckpoint(task) &&
               (model == null || _matchesModelSnapshot(task, model));
-          final baseError = '${task['error'] ?? '可沿用原模型和证据继续'}';
+          final baseError = '${task['error'] ?? '可沿用原模型和作品继续'}';
           final description = canPrepare && !hasCheckpoint
               ? '$baseError（另有 ${pendingMedia.length} 条作品待转写，继续时会自动补齐）'
               : baseError;
@@ -3413,7 +3455,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               ? '待补充素材'
               : synced
                   ? (isFailed ? '知识更新失败' : '知识更新未完成')
-                  : (isFailed ? '蒸馏失败' : '蒸馏未完成');
+                  : (isFailed ? '蒸馏失败' : '已暂停');
           return Container(
             decoration: BoxDecoration(
               color: colors.bg,
@@ -3474,30 +3516,32 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                     ],
                   ),
                 ),
-                const SizedBox(width: 12),
-                TextButton(
-                  style: tonedActionButton(tone),
-                  onPressed: busy
-                      ? null
-                      : canPrepare && model != null && !hasCheckpoint
-                          ? () => _prepareAndDistillCreator(
-                              store, creator, model, pendingMedia,
-                              priorEvidence: sameUnfinishedEvidence
-                                  ? task['source_snapshot'] as String
-                                  : null,
-                              retry: task)
-                          : () => _distillCreator(
-                                store,
-                                creator,
-                                works,
-                                model,
-                                retry: model == null ||
-                                        _matchesModelSnapshot(task, model)
-                                    ? task
+                if (!missingMaterial || canPrepare) ...[
+                  const SizedBox(width: 12),
+                  TextButton(
+                    style: tonedActionButton(tone),
+                    onPressed: busy
+                        ? null
+                        : canPrepare && model != null && !hasCheckpoint
+                            ? () => _prepareAndDistillCreator(
+                                store, creator, model, pendingMedia,
+                                priorEvidence: sameUnfinishedEvidence
+                                    ? task['source_snapshot'] as String
                                     : null,
-                              ),
-                  child: Text(synced ? '重试知识更新' : '继续蒸馏'),
-                ),
+                                retry: task)
+                            : () => _distillCreator(
+                                  store,
+                                  creator,
+                                  works,
+                                  model,
+                                  retry: model == null ||
+                                          _matchesModelSnapshot(task, model)
+                                      ? task
+                                      : null,
+                                ),
+                    child: Text(synced ? '重试知识更新' : '继续蒸馏'),
+                  ),
+                ],
               ],
             ),
           );
@@ -3505,11 +3549,11 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
 
         final subtitle = _expertMessages[id] ??
             (canPrepare
-                ? '有 ${pendingMedia.length} 条归档作品待转写，将在本机生成逐字稿并蒸馏。'
+                ? '有 ${pendingMedia.length} 条作品模型无法提取视频中的声音生成逐字稿，请手动补充逐字稿并蒸馏。'
                 : canGenerate
                     ? (published == null
-                        ? '作品证据已就绪，可发送至所选文本模型生成专家。'
-                        : '检测到新作品证据，可更新专家知识。')
+                        ? '作品已就绪，可发送至所选文本模型生成专家。'
+                        : '检测到新作品内容，可更新专家知识。')
                     : null);
         final showStatus = subtitle != null &&
             (canPrepare || canGenerate || _syncMessages.containsKey(id));
@@ -3614,7 +3658,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   Future<void> _resumeCreatorFromList(
     LocalWorkspaceStore store,
     LocalRow creator,
-    LocalRow task,
+    LocalRow? task,
     String? model,
   ) async {
     final id = creator['id'] as String;
@@ -3646,9 +3690,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       }
     }
     final evidence = creatorEvidence(works);
-    final sameUnfinishedEvidence = !creatorEvidenceHasChanged(
-        evidence, task['source_snapshot'] as String);
-    final hasCheckpoint = _hasDistillCheckpoint(task) &&
+    final sameUnfinishedEvidence = task != null &&
+        !creatorEvidenceHasChanged(evidence, task['source_snapshot'] as String);
+    final hasCheckpoint = task != null &&
+        _hasDistillCheckpoint(task) &&
         (model == null || _matchesModelSnapshot(task, model));
     if (published == null &&
         pendingMedia.isNotEmpty &&
@@ -3670,7 +3715,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       creator,
       works,
       model,
-      retry: model == null || _matchesModelSnapshot(task, model) ? task : null,
+      retry: task != null && (model == null || _matchesModelSnapshot(task, model))
+          ? task
+          : null,
     );
   }
 
@@ -3744,7 +3791,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       if (evidence.isEmpty || (evidenceUnchanged && retry == null)) {
         setState(() {
           final summary =
-              report.failureReason ?? '暂未取得新证据，可检查原片或补充字幕后再试。';
+              report.failureReason ?? '暂未取得新内容，可检查原片或补充字幕后再试。';
           _expertMessages[id] = summary;
           _appendCreatorSyncLog(
             id,
@@ -3795,7 +3842,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   Future<RoundtableModel> _resolveRoundtableModel(
       String? selection, CancelToken cancel) async {
     if (selection == null) {
-      throw const CreatorWorkflowException('请先前往「配置」配置可用模型。');
+      throw const CreatorWorkflowException('请先在「配置」中启用可用模型。');
     }
     final config = ref.read(modelServiceStoreProvider);
     final configured = ref.read(modelProvidersProvider).value ?? [];
@@ -3816,7 +3863,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         (await ref.read(modelCatalogProvider.future)).endpointTypeFor(provider);
     final key = await config.getApiKey(provider.id);
     if (key == null || key.trim().isEmpty) {
-      throw const CreatorWorkflowException('请先在模型服务中配置 API Key。');
+      throw const CreatorWorkflowException('请先在「配置」中填写模型 API Key。');
     }
     final client = ref.read(creatorRoundtableModelClientProvider);
     return (
@@ -3927,10 +3974,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       _expertCancels[id] = cancel;
       _invalidateCreatorRailState(store, id);
       _syncLogsOpen.remove('closed:$id');
-      _expertMessages[id] = '正在准备作品证据…';
-      _appendCreatorSyncLog(id, '蒸馏', '正在准备作品证据…');
+      _expertMessages[id] = '正在准备作品…';
+      _appendCreatorSyncLog(id, '蒸馏', '正在准备作品…');
     });
-    onProgress?.call('正在准备作品证据…');
+    onProgress?.call('正在准备作品…');
     String? jobId;
     try {
       if (retry?['status'] == 'queued') {
@@ -3998,7 +4045,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               .toList(),
           onCheckpoint: (offset, batch, methods) => store
               .checkpointCreatorExpertJob(activeJob, offset, batch, methods),
-          onBatch: (batch) => reportDistill('正在提炼并复核第 $batch 批证据…'));
+          onStage: reportDistill);
       if (cancel.isCancelled) throw const CreatorWorkflowException('专家生成已中断。');
       final previous = await store.latestCreatorExpert(id);
       final baseVersion = previous?['version'] as int? ?? 0;
@@ -4029,10 +4076,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         }
       }
       if (cancel.isCancelled) throw const CreatorWorkflowException('专家生成已中断。');
-      if (mounted) {
-        reportDistill('正在整理知识图谱主题…');
-      }
-      final version = await _withTopicPublishLock(() async {
+      await _withTopicPublishLock(() async {
         if (cancel.isCancelled) {
           throw const CreatorWorkflowException('专家生成已中断。');
         }
@@ -4046,9 +4090,11 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             complete: model.complete,
             preserveReconciledTopics: true,
             onBatch: (current, total) {
-              if (mounted) {
-                reportDistill('正在整理知识图谱主题（第 $current / $total 批）…');
+              if (!mounted) return;
+              if (current == 1) {
+                reportDistill('正在整理知识图谱主题，共 $total 个…');
               }
+              reportDistill('正在整理知识图谱主题（第 $current/$total 个）…');
             },
           );
         } on CreatorWorkflowException catch (error) {
@@ -4110,8 +4156,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       if (mounted) {
         final synced = request['trigger'] == 'work-sync';
         final doneMessage = synced
-            ? '知识已更新至 v$version，${merged.length} 条方法通过复核。'
-            : '已发布 v$version，${merged.length} 条方法通过复核。';
+            ? '知识更新完成，已提炼 ${merged.length} 条方法观点。'
+            : '蒸馏完成，已提炼 ${merged.length} 条方法观点。';
         setState(() {
           _seatExperts.remove((store, id));
           _invalidateCreatorRailState(store, id);
@@ -4155,7 +4201,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           _expertMessages[id] = message;
           _appendCreatorSyncLog(
             id,
-            '错误',
+            '失败',
             message,
             state: CreatorSyncLogState.error,
           );
@@ -4189,22 +4235,103 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       return;
     }
     final logs = _syncLogs.putIfAbsent(id, () => <CreatorSyncLogEntry>[]);
-    if (logs.isNotEmpty && logs.last.state == CreatorSyncLogState.active) {
-      logs[logs.length - 1] =
-          logs.last.copyWith(state: CreatorSyncLogState.done);
-    }
-    if (logs.isNotEmpty && logs.last.text == text) {
-      logs[logs.length - 1] = logs.last.copyWith(state: state);
-      return;
-    }
-    logs.add(CreatorSyncLogEntry(
+    appendCreatorSyncLogEntry(
+      logs,
       time: _clockNow(),
       tag: tag,
       text: text,
       state: state,
-    ));
-    if (logs.length > _CreatorSyncRun._maxLogEntries) {
-      logs.removeRange(0, logs.length - _CreatorSyncRun._maxLogEntries);
+      maxEntries: _CreatorSyncRun._maxLogEntries,
+    );
+    _schedulePersistCreatorLogs(
+      id,
+      logs,
+      immediate: state != CreatorSyncLogState.active,
+    );
+  }
+
+  void _attachCreatorSyncRunLogs(String creatorId, _CreatorSyncRun run) {
+    final existingLogs = _syncLogs[creatorId];
+    if (existingLogs != null &&
+        existingLogs.isNotEmpty &&
+        !identical(existingLogs, run.logs)) {
+      run.logs.insertAll(0, existingLogs);
+      if (run.logs.length > _CreatorSyncRun._maxLogEntries) {
+        run.logs.removeRange(
+          0,
+          run.logs.length - _CreatorSyncRun._maxLogEntries,
+        );
+      }
+    }
+    run.addListener(() {
+      _schedulePersistCreatorLogs(
+        creatorId,
+        run.logs,
+        immediate: run.finished || run.cancelled,
+      );
+    });
+    _schedulePersistCreatorLogs(creatorId, run.logs);
+  }
+
+  Future<void> _hydrateSyncLogs(LocalWorkspaceStore store) async {
+    try {
+      final stored = await store.loadAllCreatorActivityLogs();
+      if (!mounted || stored.isEmpty) return;
+      var changed = false;
+      for (final entry in stored.entries) {
+        final restored = <CreatorSyncLogEntry>[
+          for (final item in entry.value)
+            if (CreatorSyncLogEntry.fromJson(item, settleActive: true)
+                case final parsed?)
+              parsed,
+        ];
+        if (restored.isEmpty) continue;
+        final current = _syncLogs[entry.key];
+        if (current == null || current.isEmpty) {
+          _syncLogs[entry.key] = restored;
+          changed = true;
+        }
+      }
+      if (changed && mounted) setState(() {});
+    } catch (_) {
+      // Persisted activity logs are best-effort UI history.
+    }
+  }
+
+  void _schedulePersistCreatorLogs(
+    String creatorId,
+    List<CreatorSyncLogEntry> logs, {
+    bool immediate = false,
+  }) {
+    final store =
+        ref.read(localWorkspaceProvider).value?.store ?? _loadedSyncLogsStore;
+    if (store == null || creatorId.isEmpty) return;
+    _syncLogSaveTimers.remove(creatorId)?.cancel();
+    if (immediate) {
+      unawaited(_persistCreatorLogsNow(store, creatorId, logs));
+      return;
+    }
+    _syncLogSaveTimers[creatorId] = Timer(const Duration(milliseconds: 250), () {
+      _syncLogSaveTimers.remove(creatorId);
+      final latest = _syncLogs[creatorId] ?? logs;
+      unawaited(_persistCreatorLogsNow(store, creatorId, latest));
+    });
+  }
+
+  Future<void> _persistCreatorLogsNow(
+    LocalWorkspaceStore store,
+    String creatorId,
+    List<CreatorSyncLogEntry> logs,
+  ) async {
+    try {
+      final snapshot = [for (final entry in logs) entry.toJson()];
+      await store.saveCreatorActivityLogs(
+        creatorId,
+        snapshot,
+        maxEntries: _CreatorSyncRun._maxLogEntries,
+      );
+    } catch (_) {
+      // Activity log persistence is best-effort and must never fail sync/distill.
     }
   }
 
@@ -4232,6 +4359,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       final importRunning = backgroundImport?.value.stage.inProgress ?? false;
       final importFailed =
           backgroundImport?.value.stage == CreatorImportStage.failed;
+      final importMissingMaterial = importFailed &&
+          backgroundImport?.value.activeStage == CreatorImportStage.analyzing &&
+          _isMissingMaterialError(backgroundImport?.value.message ?? '');
+      final syncCardImportFailed = importFailed && !importMissingMaterial;
       final portraitRunning = _pendingSeatWrites.contains(id) ||
           (backgroundImport?.value.portrait?.state == CreatorTaskState.running);
       final isProcessing = run != null ||
@@ -4247,7 +4378,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               ? (backgroundImport?.value.portrait?.message ?? '正在后台生成圆桌形象…')
               : null) ??
           failure?.message ??
-          (importFailed ? backgroundImport?.value.message : null) ??
+          (syncCardImportFailed ? backgroundImport?.value.message : null) ??
           _syncMessages[id] ??
           (date == null ? '尚未同步' : '已同步作品');
       final action = failure == null
@@ -4257,7 +4388,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               : '重试';
       final visualStatus = isProcessing
           ? CreatorSyncVisualStatus.running
-          : (failure != null || importFailed)
+          : (failure != null || syncCardImportFailed)
               ? CreatorSyncVisualStatus.failed
               : date != null
                   ? CreatorSyncVisualStatus.success
@@ -4398,6 +4529,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               ref.read(creatorDouyinAdapterProvider)(),
               latest: request.latest,
             );
+            _attachCreatorSyncRunLogs(id, run);
             setState(() {
               _runningSyncs[id] = run;
               _syncFailures.remove(id);
@@ -4631,7 +4763,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     final id = creator['id'] as String;
     final request = _syncKnowledgeRequests[id] = Object();
     bool active() => mounted && identical(_syncKnowledgeRequests[id], request);
-    const checking = '正在检查可更新的作品证据…';
+    const checking = '正在检查可更新的作品…';
     try {
       if (!_expertCancels.containsKey(id)) {
         setState(() => _expertMessages[id] = checking);
@@ -4645,7 +4777,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       final published = await store.latestCreatorExpert(id);
       if (!active()) return;
       if (evidence.isEmpty) {
-        setState(() => _expertMessages[id] = '暂无可更新的证据，可补充逐字稿或图片文字。');
+        setState(() => _expertMessages[id] = '暂无可更新的作品，可补充逐字稿或图片文字。');
         return;
       }
       if (!creatorEvidenceHasChanged(
@@ -4679,7 +4811,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         }
       }
       if (model == null) {
-        setState(() => _expertMessages[id] = '有新证据，选择可用模型后可更新知识。');
+        setState(() => _expertMessages[id] = '有新作品内容，选择可用模型后可更新知识。');
         return;
       }
       final choice = jsonDecode(model) as List;
@@ -4795,7 +4927,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         if (report.failedSubtitles > 0)
           '${report.failedSubtitles} 份平台字幕未归档，可再次同步。',
         if (transcription.saved > 0) '已补充 ${transcription.saved} 份本机逐字稿。',
-        if (transcription.failed > 0) '${transcription.failed} 条作品尚无逐字稿。',
+        if (transcription.failed > 0)
+          '${transcription.failed} 条作品模型无法提取视频中的声音生成逐字稿，请手动补充逐字稿并蒸馏。',
         if (transcription.failureReason case final String reason) reason,
         if (report.images > 0) '已归档 ${report.images} 张图片。',
         if (report.failedImages > 0) '${report.failedImages} 张图片未归档，可再次同步。',
@@ -4954,18 +5087,17 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
 
   Future<void> _previewWorkMedia(String name, String title) async {
     final file = await _mediaFile(name);
-    final large = await file.exists() &&
-        await file.length() > attachmentPreviewLimit('video');
     if (!mounted) return;
-    if (large) {
-      await _openCreatorLocalVideo(context, file.uri);
-      return;
-    }
-    final extension = name.split('.').last;
+    final extension = name.split('.').last.toLowerCase();
+    final mime = switch (extension) {
+      'm4a' => 'audio/mp4',
+      'mov' => 'video/quicktime',
+      _ => 'video/mp4',
+    };
     await _showFilePreview(AttachmentPreviewTarget(
       url: file.uri.toString(),
       name: '$title.$extension',
-      mime: extension == 'mov' ? 'video/quicktime' : 'video/mp4',
+      mime: mime,
     ));
   }
 
@@ -5135,7 +5267,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         archivedMedia: archivedMedia,
         transcript: cues
             .map((cue) =>
-                '${creatorTimecode(cue.startMs)} → ${creatorTimecode(cue.endMs)}\n${cue.text}')
+                '${creatorShortTimecode(cue.startMs)} → ${creatorShortTimecode(cue.endMs)}\n${cue.text}')
             .join('\n\n'),
         cues: [
           for (final cue in cues)
@@ -5195,12 +5327,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     return media?.endsWith('.m4a') == true ? '音频' : '视频';
   }
 
-  String _shortWorkTime(int milliseconds) {
-    final time = Duration(milliseconds: milliseconds);
-    String two(int value) => value.toString().padLeft(2, '0');
-    return '${time.inHours > 0 ? '${two(time.inHours)}:' : ''}'
-        '${two(time.inMinutes.remainder(60))}:${two(time.inSeconds.remainder(60))}';
-  }
+  String _shortWorkTime(int milliseconds) => creatorShortTimecode(milliseconds);
 
   String _workSubtitle(LocalRow work) {
     final kind = _workType(work);
@@ -5346,13 +5473,49 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             ],
           ),
         if (playing) ...[
-          const SizedBox(height: 6),
+          const SizedBox(height: 10),
           _CreatorInlineMedia(
             key: ValueKey(archivedMedia),
             title: title,
             name: archivedMedia,
             audio: kind == '音频',
             read: _mediaFile,
+            showHeader: false,
+            showFooterActions: true,
+            footerLeading: ['likes', 'comments', 'collects']
+                    .any((key) => (work[key] as num? ?? 0) > 0)
+                ? Wrap(
+                    spacing: 14,
+                    runSpacing: 6,
+                    children: [
+                      for (final (icon, value, label) in [
+                        (CupertinoIcons.heart, work['likes'] ?? 0, '赞'),
+                        (
+                          CupertinoIcons.chat_bubble,
+                          work['comments'] ?? 0,
+                          '评论'
+                        ),
+                        (CupertinoIcons.star, work['collects'] ?? 0, '收藏'),
+                      ])
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(icon,
+                                size: 13, color: RoundtablePalette.muted),
+                            const SizedBox(width: 4),
+                            Text(
+                              '$value $label',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: RoundtablePalette.secondary,
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
+                  )
+                : null,
             onClose: showTranscript,
           ),
         ],
@@ -5669,8 +5832,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             ),
           ),
         ],
-        if (['likes', 'comments', 'collects']
-            .any((key) => (work[key] as num? ?? 0) > 0))
+        if (!playing &&
+            ['likes', 'comments', 'collects']
+                .any((key) => (work[key] as num? ?? 0) > 0))
           Padding(
             padding: const EdgeInsets.only(top: 10),
             child: Wrap(
@@ -5826,14 +5990,29 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('无法读取归档作品。')));
+            .showSnackBar(const SnackBar(content: Text('无法打开该作品。')));
       }
       return;
     }
     if (!mounted) return;
-    final historical =
-        work != null && work['source_version'] != evidence['source_version'];
-    final time = creatorEvidenceLocation(evidence);
+    final metadata = work == null
+        ? const <String, dynamic>{}
+        : jsonDecode(work['metadata'] as String? ?? '{}') as Map;
+    final archivedMedia = creatorArchivedMediaName(metadata);
+    final kind = work == null ? '' : _workType(work);
+    final workTitle =
+        work == null ? '' : normalizeCreatorWorkTitle(work['title']);
+    final fallbackTitle = normalizeCreatorWorkTitle(evidence['title']);
+    final dialogTitle = workTitle.isNotEmpty
+        ? workTitle
+        : fallbackTitle.isNotEmpty
+            ? fallbackTitle
+            : '关联作品';
+    final sourceUrl = '${work?['source_url'] ?? evidence['url'] ?? ''}'.trim();
+    final sourceUri = Uri.tryParse(sourceUrl);
+    final images =
+        (metadata['images'] as List? ?? const []).whereType<String>().toList();
+    final cover = work?['cover_url'] as String? ?? '';
     await showRoundtableDialog<void>(
       context: context,
       builder: (context) => UiContentDialog(
@@ -5841,75 +6020,72 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         maxHeight: 690,
         child: Padding(
           padding: const EdgeInsets.all(24),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            UiSheetHeader(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              UiSheetHeader(
                 showCloseTooltip: false,
-                title: '关联作品',
-                onClose: () => Navigator.of(context).pop()),
-            const SizedBox(height: 16),
-            Flexible(
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.fromLTRB(14, 11, 14, 12),
-                      decoration: BoxDecoration(
-                        color: RoundtablePalette.soft,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: RoundtablePalette.softLine),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              const Icon(
-                                CupertinoIcons.quote_bubble,
-                                size: 13,
-                                color: RoundtablePalette.accent,
-                              ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  historical
-                                      ? '历史版本引用 · $time'
-                                      : '专家引用 · $time',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: RoundtablePalette.accent,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          SelectableText(
-                            evidence['text'] as String,
-                            style: const TextStyle(
-                              fontSize: 13.5,
-                              height: 1.5,
-                              color: RoundtablePalette.ink,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    if (work == null)
-                      const Text('本机归档中找不到该作品。')
-                    else
-                      _workDetail(work, store,
-                          readOnly: true,
-                          highlightedParagraph: historical
-                              ? null
-                              : evidence['paragraph_number'] as int?),
-                  ],
-                ),
+                title: dialogTitle,
+                onClose: () => Navigator.of(context).pop(),
               ),
-            ),
-          ]),
+              const SizedBox(height: 16),
+              if (work == null)
+                const Text('本机归档中找不到该作品。')
+              else if (archivedMedia != null)
+                _CreatorInlineMedia(
+                  key: ValueKey(archivedMedia),
+                  title: dialogTitle,
+                  name: archivedMedia,
+                  audio: kind == '音频',
+                  read: _mediaFile,
+                  showHeader: false,
+                  onClose: () => Navigator.of(context).pop(),
+                )
+              else if (images.isNotEmpty || cover.isNotEmpty)
+                SizedBox(
+                  height: 340,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: images.isEmpty ? 1 : images.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 10),
+                    itemBuilder: (context, index) {
+                      final url = images.isEmpty ? cover : images[index];
+                      return ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: _workImage(
+                          metadata,
+                          index,
+                          url,
+                          width: 460,
+                          height: 340,
+                          fit: BoxFit.contain,
+                        ),
+                      );
+                    },
+                  ),
+                )
+              else
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 12),
+                  child: Text('原片尚未下载到本机，可打开原地址查看。'),
+                ),
+              if (sourceUri != null &&
+                  (sourceUri.scheme == 'http' || sourceUri.scheme == 'https')) ...[
+                const SizedBox(height: 14),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: OutlinedButton.icon(
+                    style: roundtableSecondaryButtonStyle(minHeight: 32),
+                    icon: const Icon(CupertinoIcons.arrow_up_right, size: 12),
+                    onPressed: () => launchUrl(sourceUri,
+                        mode: LaunchMode.externalApplication),
+                    label: const Text('打开原地址'),
+                  ),
+                ),
+              ],
+            ],
+          ),
         ),
       ),
     );
@@ -5929,17 +6105,28 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   }
 
   Future<List<LocalRow>> _publishedExperts(
-          LocalWorkspaceStore store, List<LocalRow> creators) async =>
-      [
-        for (final creator in creators)
-          if (await store.latestCreatorExpert(creator['id'] as String)
-              case final LocalRow expert)
-            {
-              ...expert,
-              'name': creator['name'],
-              'avatar_url': creator['avatar_url'],
-            },
-      ];
+      LocalWorkspaceStore store, List<LocalRow> creators) async {
+    final result = <LocalRow>[];
+    for (final creator in creators) {
+      final creatorId = creator['id'] as String;
+      final expert = await store.latestCreatorExpert(creatorId);
+      if (expert == null) continue;
+      final rawEvidence = expert['evidence'] as String? ?? '[]';
+      final evidence = evidenceNeedsTitleHydration(rawEvidence)
+          ? hydrateEvidenceTitles(
+              rawEvidence,
+              creatorWorkTitleMap(await store.creatorWorks(creatorId)),
+            )
+          : rawEvidence;
+      result.add({
+        ...expert,
+        'evidence': evidence,
+        'name': creator['name'],
+        'avatar_url': creator['avatar_url'],
+      });
+    }
+    return result;
+  }
 
   Future<List<LocalRow>> _knowledgeExpertsFor(
     LocalWorkspaceStore store,
@@ -6013,7 +6200,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                     emptyTitle(),
                     const Padding(
                         padding: EdgeInsets.all(16),
-                        child: Text('无法读取已发布的知识。')),
+                        child: Text('无法读取知识图谱数据。')),
                   ],
                 );
               }
@@ -6111,81 +6298,56 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                           FutureBuilder<List<LocalRow>>(
                               future: published,
                               builder: (context, snapshot) {
-                                final experts = snapshot.data ?? const [];
-                                final canGenerate =
-                                    selectedModel != null && experts.isNotEmpty;
-                                Widget action(bool canOpen) =>
-                                    FilledButton.icon(
-                                      style: roundtablePrimaryButtonStyle(
-                                          minHeight: 32),
-                                      key: ValueKey(
-                                          'creator-generate-${kind.name}'),
-                                      onPressed: !canOpen
-                                          ? null
-                                          : () async {
-                                              final created =
-                                                  await showRoundtableDialog<
-                                                          LocalRow>(
-                                                      context: context,
-                                                      barrierDismissible: false,
-                                                      builder: (_) =>
-                                                          CreatorAssetDialog(
-                                                            kind: kind,
-                                                            experts: experts,
-                                                            store: store,
-                                                            canGenerate:
-                                                                canGenerate,
-                                                            scopedCreator:
-                                                                scopedCreator,
-                                                            resolveOriginalModel:
-                                                                (model,
-                                                                        token) =>
-                                                                    _resolveRoundtableModel(
-                                                              jsonEncode([
-                                                                model[
-                                                                    'provider_id'],
-                                                                model[
-                                                                    'model_id']
-                                                              ]),
-                                                              token,
-                                                            ),
-                                                            resolveModel:
-                                                                (token) =>
-                                                                    _resolveRoundtableModel(
-                                                                        selectedModel,
-                                                                        token),
-                                                          ));
-                                              if (mounted && created != null) {
-                                                setState(
-                                                    () => _assetRevision++);
-                                                await _openAsset(
-                                                  created,
-                                                  kind,
-                                                  export: false,
-                                                );
-                                              }
-                                            },
-                                      icon: const Icon(
-                                        Icons.auto_awesome_rounded,
-                                        size: 14,
+                                return FilledButton.icon(
+                                  style: roundtablePrimaryButtonStyle(
+                                      minHeight: 32),
+                                  key: ValueKey('creator-generate-${kind.name}'),
+                                  onPressed: () async {
+                                    final experts = snapshot.hasData
+                                        ? snapshot.data!
+                                        : await published;
+                                    final canGenerate = selectedModel != null &&
+                                        experts.isNotEmpty;
+                                    if (!context.mounted) return;
+                                    final created =
+                                        await showRoundtableDialog<LocalRow>(
+                                      context: context,
+                                      barrierDismissible: false,
+                                      builder: (_) => CreatorAssetDialog(
+                                        kind: kind,
+                                        experts: experts,
+                                        store: store,
+                                        canGenerate: canGenerate,
+                                        scopedCreator: scopedCreator,
+                                        resolveOriginalModel: (model, token) =>
+                                            _resolveRoundtableModel(
+                                          jsonEncode([
+                                            model['provider_id'],
+                                            model['model_id'],
+                                          ]),
+                                          token,
+                                        ),
+                                        resolveModel: (token) =>
+                                            _resolveRoundtableModel(
+                                          selectedModel,
+                                          token,
+                                        ),
                                       ),
-                                      label: const Text('开始生成'),
                                     );
-                                if (canGenerate) return action(true);
-                                return FutureBuilder<LocalRow?>(
-                                  future: store
-                                      .lastResumableCreatorAssetJob(kind.name),
-                                  builder: (context, pending) {
-                                    final job = pending.data;
-                                    final canResume = job != null &&
-                                        (scopedId == null ||
-                                            creatorAssetSnapshotMatchesCreator(
-                                              job['source_snapshot'] as String?,
-                                              scopedId,
-                                              exactSingle: true,
-                                            ));
-                                    return action(canResume);
+                                    if (mounted && created != null) {
+                                      setState(() => _assetRevision++);
+                                      await _openAsset(
+                                        created,
+                                        kind,
+                                        export: false,
+                                      );
+                                    }
                                   },
+                                  icon: const Icon(
+                                    Icons.auto_awesome_rounded,
+                                    size: 14,
+                                  ),
+                                  label: const Text('开始生成'),
                                 );
                               }),
                         ])),
@@ -6517,14 +6679,28 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           }
           final bytes = await file.readAsBytes();
           verifyRenderedCreatorAsset(kind, bytes);
-          final content =
-              utf8.decode(ZipDecoder().decodeBytes(bytes).files.single.content);
+          final archiveFiles = ZipDecoder()
+              .decodeBytes(bytes)
+              .files
+              .where((entry) => entry.isFile)
+              .toList()
+            ..sort((a, b) {
+              if (a.name == 'SKILL.md') return -1;
+              if (b.name == 'SKILL.md') return 1;
+              return a.name.compareTo(b.name);
+            });
+          final skillFiles = <String, String>{
+            for (final entry in archiveFiles)
+              entry.name: utf8.decode(entry.content),
+          };
+          final content = skillFiles['SKILL.md'] ?? skillFiles.values.first;
           if (!mounted) return;
           await showRoundtableDialog<void>(
             context: context,
             builder: (_) => CreatorSkillPreview(
               title: '${row['title']}',
               content: content,
+              files: skillFiles,
               onDownload: () => _openAsset(row, kind, export: true),
             ),
           );
@@ -6629,19 +6805,6 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           ]),
         ),
       );
-}
-
-Future<void> _openCreatorLocalVideo(BuildContext context, Uri uri) async {
-  try {
-    if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
-  } on Exception {
-    // A missing default media player is shown as an inline action failure.
-  }
-  if (context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('无法打开本机播放器。')),
-    );
-  }
 }
 
 class _CreatorWorkTitle extends StatefulWidget {
@@ -6755,6 +6918,9 @@ class _CreatorInlineMedia extends StatefulWidget {
     required this.audio,
     required this.read,
     required this.onClose,
+    this.showHeader = true,
+    this.showFooterActions = false,
+    this.footerLeading,
   });
 
   final String title;
@@ -6762,6 +6928,9 @@ class _CreatorInlineMedia extends StatefulWidget {
   final bool audio;
   final Future<File> Function(String) read;
   final VoidCallback onClose;
+  final bool showHeader;
+  final bool showFooterActions;
+  final Widget? footerLeading;
 
   @override
   State<_CreatorInlineMedia> createState() => _CreatorInlineMediaState();
@@ -6770,7 +6939,7 @@ class _CreatorInlineMedia extends StatefulWidget {
 class _CreatorInlineMediaState extends State<_CreatorInlineMedia> {
   late final _target = _load();
 
-  Future<({AttachmentPreviewTarget target, bool large})> _load() async {
+  Future<AttachmentPreviewTarget> _load() async {
     final file = await widget.read(widget.name);
     if (!await file.exists()) throw StateError('作品媒体文件缺失');
     final extension = widget.name.split('.').last.toLowerCase();
@@ -6779,13 +6948,10 @@ class _CreatorInlineMediaState extends State<_CreatorInlineMedia> {
       'mov' => 'video/quicktime',
       _ => 'video/mp4',
     };
-    return (
-      target: AttachmentPreviewTarget(
-        url: file.uri.toString(),
-        name: '${widget.title}.$extension',
-        mime: mime,
-      ),
-      large: await file.length() > attachmentPreviewLimit('video'),
+    return AttachmentPreviewTarget(
+      url: file.uri.toString(),
+      name: '${widget.title}.$extension',
+      mime: mime,
     );
   }
 
@@ -6793,32 +6959,45 @@ class _CreatorInlineMediaState extends State<_CreatorInlineMedia> {
   Widget build(BuildContext context) => LayoutBuilder(
         builder: (context, layout) => SizedBox(
           height: widget.audio
-              ? 180
-              : (layout.maxWidth * 9 / 16 + 34).clamp(220.0, 470.0),
+              ? (widget.showFooterActions ? 176 : 180)
+              : (layout.maxWidth * 9 / 16 +
+                      (widget.showHeader || widget.showFooterActions ? 38 : 0))
+                  .clamp(220.0, 500.0),
           child: FutureBuilder(
             future: _target,
             builder: (context, snapshot) {
               if (snapshot.hasError) {
-                return const Center(child: Text('本机媒体不可播放，可打开原作品或查看逐字稿。'));
+                return Center(
+                  child: Text(
+                    (widget.showHeader || widget.showFooterActions)
+                        ? '本机媒体不可播放，可打开原作品或查看逐字稿。'
+                        : '本机${widget.audio ? '音频' : '视频'}暂不可播放，可点击「打开原地址」查看。',
+                  ),
+                );
               }
-              final data = snapshot.data;
-              if (data == null) {
+              final target = snapshot.data;
+              if (target == null) {
                 return const Center(child: CupertinoActivityIndicator());
               }
-              if (data.large) {
-                return Center(
-                  child: TextButton(
-                    style: roundtableTextControlStyle,
-                    onPressed: () => _openCreatorLocalVideo(
-                        context, Uri.parse(data.target.url)),
-                    child: const Text('用本机播放器打开原片'),
-                  ),
+              if (widget.showFooterActions) {
+                return NativeMediaPlayerPanel(
+                  target: target,
+                  audio: widget.audio,
+                  showHeader: false,
+                  showFooterActions: true,
+                  footerLeading: widget.footerLeading,
+                  mediaBorderRadius: BorderRadius.circular(8),
+                  useStandardCloseButton: true,
+                  onClose: widget.onClose,
                 );
               }
               return ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: AttachmentPreviewPanel(
-                  target: data.target,
+                child: NativeMediaPlayerPanel(
+                  target: target,
+                  audio: widget.audio,
+                  showHeader: widget.showHeader,
+                  showIdentity: false,
                   useStandardCloseButton: true,
                   onClose: widget.onClose,
                 ),
@@ -6873,35 +7052,25 @@ class _CreatorSyncRun extends ChangeNotifier {
   final List<CreatorSyncLogEntry> logs = [];
 
   void _appendLog(String tag, String text, CreatorSyncLogState state) {
-    if (logs.isNotEmpty && logs.last.state == CreatorSyncLogState.active) {
-      logs[logs.length - 1] =
-          logs.last.copyWith(state: CreatorSyncLogState.done);
-    }
-    if (logs.isNotEmpty && logs.last.text == text) {
-      logs[logs.length - 1] = logs.last.copyWith(state: state);
-      return;
-    }
-    logs.add(CreatorSyncLogEntry(
+    appendCreatorSyncLogEntry(
+      logs,
       time: _clockNow(),
       tag: tag,
       text: text,
       state: state,
-    ));
-    if (logs.length > _maxLogEntries) {
-      logs.removeRange(0, logs.length - _maxLogEntries);
-    }
+      maxEntries: _maxLogEntries,
+    );
   }
 
   void recordExternalLog(String tag, String text, CreatorSyncLogState state) {
-    logs.add(CreatorSyncLogEntry(
+    appendCreatorSyncLogEntry(
+      logs,
       time: _clockNow(),
       tag: tag,
       text: text,
       state: state,
-    ));
-    if (logs.length > _maxLogEntries) {
-      logs.removeRange(0, logs.length - _maxLogEntries);
-    }
+      maxEntries: _maxLogEntries,
+    );
     notifyListeners();
   }
 
@@ -7117,7 +7286,7 @@ class _SyncCreatorDialogState extends ConsumerState<_SyncCreatorDialog> {
                               const SizedBox(width: 6),
                               Tooltip(
                                 message: '按发布时间从新到旧选取作品，跳过已导入的作品。'
-                                    '更新专家时，所选模型会收到作品证据及已有图谱的规则摘要。',
+                                    '更新专家时，所选模型会收到作品内容及已有图谱的规则摘要。',
                                 child: Icon(
                                   CupertinoIcons.info_circle,
                                   size: 14,
@@ -8135,7 +8304,7 @@ class _AddDouyinCreatorDialogState
               Padding(
                 padding: const EdgeInsets.only(bottom: 3),
                 child: Text(
-                  '开始后自动归档作品并生成专家。所选模型会收到作品证据和图谱规则摘要。',
+                  '开始后自动归档作品并生成专家。所选模型会收到作品内容和图谱规则摘要。',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                         height: 1.4,

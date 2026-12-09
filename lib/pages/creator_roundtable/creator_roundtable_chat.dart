@@ -74,6 +74,8 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
   final _messages = ScrollController(keepScrollOffset: false);
   final _experts = <LocalRow>[];
   final _selected = <String>{};
+  final _workTitles = <String, String>{};
+  final _loadedTitleCreators = <String>{};
   late final _session = widget.session ?? RoundtableChatSession();
   Map<String?, String> get _drafts => _session.drafts;
   List<LocalRow> _chats = const [], _turns = const [];
@@ -92,25 +94,68 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
     _load();
   }
 
+  @override
+  void didUpdateWidget(covariant CreatorRoundtableChat oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.creators != oldWidget.creators) {
+      _loadedTitleCreators.clear();
+    }
+  }
+
+  Future<void> _ensureCreatorTitles(String creatorId) async {
+    if (!_loadedTitleCreators.add(creatorId)) return;
+    _workTitles
+        .addAll(creatorWorkTitleMap(await widget.store.creatorWorks(creatorId)));
+  }
+
+  Future<List<LocalRow>> _hydrateTurns(List<LocalRow> turns) async {
+    if (!turns.any((turn) =>
+        evidenceNeedsTitleHydration(turn['evidence'] as String? ?? ''))) {
+      return turns;
+    }
+    for (final creator in widget.creators) {
+      await _ensureCreatorTitles(creator['id'] as String);
+    }
+    if (_workTitles.isEmpty) return turns;
+    return [
+      for (final turn in turns)
+        turn['evidence'] is String &&
+                evidenceNeedsTitleHydration(turn['evidence'] as String)
+            ? {
+                ...turn,
+                'evidence': hydrateEvidenceTitles(
+                  turn['evidence'] as String,
+                  _workTitles,
+                ),
+              }
+            : turn,
+    ];
+  }
+
   Future<void> _load() async {
     try {
       final chats = await widget.store.roundtableChats();
       final ready = <LocalRow>[];
       for (final creator in widget.creators) {
-        final expert =
-            await widget.store.latestCreatorExpert(creator['id'] as String);
-        if (expert != null) {
-          ready.add({
-            ...expert,
-            'name': creator['name'],
-            'avatar_url': creator['avatar_url'],
-          });
+        final creatorId = creator['id'] as String;
+        final expert = await widget.store.latestCreatorExpert(creatorId);
+        if (expert == null) continue;
+        final rawEvidence = expert['evidence'] as String? ?? '[]';
+        if (evidenceNeedsTitleHydration(rawEvidence)) {
+          await _ensureCreatorTitles(creatorId);
         }
+        ready.add({
+          ...expert,
+          'evidence': hydrateEvidenceTitles(rawEvidence, _workTitles),
+          'name': creator['name'],
+          'avatar_url': creator['avatar_url'],
+        });
       }
       final active = _session.active;
       final id = chats.any((row) => row['id'] == active) ? active : null;
-      final turns =
-          id == null ? <LocalRow>[] : await widget.store.roundtableTurns(id);
+      final turns = id == null
+          ? <LocalRow>[]
+          : await _hydrateTurns(await widget.store.roundtableTurns(id));
       if (!mounted) return;
       _question.text = _drafts[id] ?? '';
       setState(() {
@@ -181,8 +226,9 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
       _loading = true;
     });
     try {
-      final turns =
-          id == null ? <LocalRow>[] : await widget.store.roundtableTurns(id);
+      final turns = id == null
+          ? <LocalRow>[]
+          : await _hydrateTurns(await widget.store.roundtableTurns(id));
       if (!mounted) return;
       _question.text = _drafts[id] ?? '';
       setState(() {
@@ -301,7 +347,8 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
       savedChatId = id;
       if (_drafts[chatId] == draft) _drafts.remove(chatId);
       final chats = await widget.store.roundtableChats();
-      final turns = await widget.store.roundtableTurns(id);
+      final turns =
+          await _hydrateTurns(await widget.store.roundtableTurns(id));
       if (!mounted) return;
       final followReply =
           !_messages.hasClients || _messages.position.extentAfter < 48;
@@ -929,7 +976,7 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
             else if (_experts.isEmpty)
               Padding(
                 padding: const EdgeInsets.all(8),
-                child: Text(_error ?? '暂无可用专家，请先在博主详情生成专家。'),
+                child: Text(_error ?? '暂无可对话的博主，请先完成博主蒸馏。'),
               )
             else
               Flexible(
@@ -1197,7 +1244,7 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
       if (_turns.isEmpty && pending == null) {
         final suggestions = _questionSuggestions(centered: true);
         final titleText = _experts.isEmpty
-            ? '请先在博主详情生成专家。'
+            ? '请先完成博主蒸馏后再开始对话。'
             : _selected.isEmpty
                 ? '请先在左下角选择专家开始对话'
                 : '圆桌专家已就座，今天想聊点什么？';
@@ -1568,35 +1615,46 @@ class _RoundtableCitationsState extends State<_RoundtableCitations> {
   static const _collapsedLimit = 3;
   bool _showAll = false;
 
+  List<Map> _dedupeSources(List<Map> sources) {
+    final result = <Map>[];
+    final seen = <String>{};
+    for (final source in sources) {
+      final workId = (source['work_id'] as String?)?.trim() ?? '';
+      final url = (source['url'] as String?)?.trim() ?? '';
+      final rawTitle = normalizeCreatorWorkTitle(source['title']);
+      final key = workId.isNotEmpty
+          ? 'work:$workId'
+          : url.isNotEmpty
+              ? 'url:$url'
+              : rawTitle.isNotEmpty
+                  ? 'title:$rawTitle'
+                  : '';
+      if (key.isEmpty || seen.add(key)) {
+        result.add(source);
+      }
+    }
+    return result;
+  }
+
   String _pillLabel(int index, Map source) {
-    final location = creatorCompactEvidenceLocation(source);
-    final rawTitle = (source['title'] as String?)?.trim() ?? '';
+    final rawTitle = normalizeCreatorWorkTitle(source['title']);
     if (rawTitle.isNotEmpty) {
-      return '《$rawTitle》 · $location';
+      return '《$rawTitle》';
     }
     final excerpt = ((source['text'] as String?) ?? '')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
-    if (excerpt.isEmpty) return '[${index + 1}] $location';
-    return '$excerpt · $location';
-  }
-
-  String _pillTooltip(int index, Map source) {
-    final archived =
-        widget.onOpenEvidence != null && source['work_id'] is String;
-    final action = archived ? '查看归档作品' : '打开原作品';
-    final location = creatorEvidenceLocation(source);
-    final excerpt = ((source['text'] as String?) ?? '').trim();
-    if (excerpt.isEmpty) return '[${index + 1}] $location · $action';
-    return '[${index + 1}] $location\n$excerpt\n($action)';
+    if (excerpt.isEmpty) return '[${index + 1}]';
+    return excerpt;
   }
 
   @override
   Widget build(BuildContext context) {
-    final total = widget.sources.length;
+    final deduped = _dedupeSources(widget.sources);
+    final total = deduped.length;
     final visible = _showAll || total <= _collapsedLimit
-        ? widget.sources
-        : widget.sources.take(_collapsedLimit).toList();
+        ? deduped
+        : deduped.take(_collapsedLimit).toList();
     final hiddenCount = total - visible.length;
 
     return Wrap(
@@ -1608,7 +1666,6 @@ class _RoundtableCitationsState extends State<_RoundtableCitations> {
           _RoundtableCitationPill(
             key: ValueKey('roundtable-citation-pill-$index'),
             label: _pillLabel(index, source),
-            tooltip: _pillTooltip(index, source),
             archived:
                 widget.onOpenEvidence != null && source['work_id'] is String,
             onTap: () => _openSource(source),
@@ -1636,86 +1693,61 @@ class _RoundtableCitationsState extends State<_RoundtableCitations> {
   }
 }
 
-class _RoundtableCitationPill extends StatefulWidget {
+class _RoundtableCitationPill extends StatelessWidget {
   const _RoundtableCitationPill({
     super.key,
     required this.label,
-    required this.tooltip,
     required this.archived,
     required this.onTap,
   });
 
   final String label;
-  final String tooltip;
   final bool archived;
   final VoidCallback onTap;
-
-  @override
-  State<_RoundtableCitationPill> createState() =>
-      _RoundtableCitationPillState();
-}
-
-class _RoundtableCitationPillState extends State<_RoundtableCitationPill> {
-  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final dark = theme.brightness == Brightness.dark;
-    final accent = widget.archived
-        ? RoundtablePalette.accent
-        : scheme.primary;
-    final bg = _hovered
-        ? Color.alphaBlend(
-            accent.withValues(alpha: dark ? 0.16 : 0.06),
-            dark ? scheme.surface : RoundtablePalette.surface,
-          )
-        : (dark ? scheme.surface : RoundtablePalette.surface);
-    final border = _hovered
-        ? accent.withValues(alpha: 0.42)
-        : (dark ? scheme.outlineVariant : RoundtablePalette.line);
+    final accent = archived ? RoundtablePalette.accent : scheme.primary;
+    final bg = dark ? scheme.surface : RoundtablePalette.surface;
+    final border = dark ? scheme.outlineVariant : RoundtablePalette.line;
 
-    return Tooltip(
-      message: widget.tooltip,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 140),
-            constraints: const BoxConstraints(maxWidth: 420),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: border),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(CupertinoIcons.doc_text, size: 13, color: accent),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    widget.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      height: 1.3,
-                      color: accent,
-                      fontWeight: FontWeight.w500,
-                    ),
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 420),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: border),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(CupertinoIcons.doc_text, size: 13, color: accent),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.3,
+                    color: accent,
+                    fontWeight: FontWeight.w500,
                   ),
                 ),
-                const SizedBox(width: 5),
-                Icon(CupertinoIcons.arrow_up_right, size: 12, color: accent),
-              ],
-            ),
+              ),
+              const SizedBox(width: 5),
+              Icon(CupertinoIcons.arrow_up_right, size: 12, color: accent),
+            ],
           ),
         ),
       ),

@@ -92,8 +92,9 @@ void main() {
       expect(body, contains('avatar.png'));
       expect(body, contains('gpt-image-model'));
       expect(body, contains('transparent'));
-      expect(body, contains('left side of the table'));
-      expect(body, contains('facing inward'));
+      expect(body, contains('back center-right of the table'));
+      expect(body, contains('front view facing the camera'));
+      expect(body, contains('never rear view'));
       expect(body, contains('entire seated pose and chair'));
       return ResponseBody.fromString(
           jsonEncode({
@@ -202,5 +203,16 @@ void main() {
       creatorPortraitPrompt(0),
       contains('natural-proportioned AI character'),
     );
+    for (var slot = 0; slot < creatorRoundtableMaxSeats; slot++) {
+      final prompt = creatorPortraitPrompt(slot);
+      expect(prompt, contains('front view facing the camera'),
+          reason: 'slot=$slot');
+      expect(prompt, isNot(contains('facing away from the camera')),
+          reason: 'slot=$slot');
+      expect(prompt, isNot(contains('right-facing side profile')),
+          reason: 'slot=$slot');
+      expect(prompt, isNot(contains('left-facing side profile')),
+          reason: 'slot=$slot');
+    }
   });
 }

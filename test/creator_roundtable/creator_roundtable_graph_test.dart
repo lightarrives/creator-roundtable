@@ -316,13 +316,14 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(FilterChip, '适用条件 · 有试点交付'));
     await tester.pumpAndSettle();
-    expect(find.text('第 2 张图片'), findsOneWidget);
+    expect(find.text('第 2 张图片'), findsNothing);
+    expect(find.text('验收第二批样本'), findsOneWidget);
     await tester.binding.setSurfaceSize(const Size(700, 600));
     await tester.pumpAndSettle();
-    expect(find.text('第 2 张图片'), findsOneWidget);
+    expect(find.text('验收第二批样本'), findsOneWidget);
     await tester.tap(find.text('关联作品 · 1'));
     await tester.pumpAndSettle();
-    expect(find.text('第 2 张图片'), findsNothing);
+    expect(find.text('验收第二批样本'), findsNothing);
 
     await tester.binding.setSurfaceSize(const Size(520, 600));
     await tester.pumpAndSettle();
@@ -656,5 +657,73 @@ void main() {
     expect(singlePositions.containsKey('creator-hub:creator-0'), isFalse);
     expect(singlePositions.containsKey('m-1-0'), isTrue);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('知识图谱关联作品按作品去重且不展示具体时间点', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1024, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: CreatorRoundtableGraph(
+          experts: [
+            {
+              'id': 'creator',
+              'name': '博主',
+              'version': 1,
+              'content': jsonEncode({
+                'methods': [
+                  {
+                    'id': 'm1',
+                    'problem': '如何做预算复核',
+                    'steps': [
+                      {
+                        'evidence_ids': ['e1', 'e2'],
+                      }
+                    ],
+                  },
+                ],
+                'graph_topics': [
+                  {
+                    'id': 't1',
+                    'title': '预算复核',
+                    'meaning': '核对发票与预算',
+                    'method_id': 'm1',
+                    'fingerprint': 'f1',
+                    'evidence_ids': ['e1', 'e2'],
+                  },
+                ],
+              }),
+              'evidence': jsonEncode([
+                {
+                  'id': 'e1',
+                  'work_id': 'w1',
+                  'title': '新手预算避坑指南',
+                  'start_ms': 15620,
+                  'end_ms': 20100,
+                  'text': '这是一句很长的逐字稿内容不应替代作品标题',
+                },
+                {
+                  'id': 'e2',
+                  'work_id': 'w1',
+                  'title': '新手预算避坑指南',
+                  'start_ms': 41000,
+                  'end_ms': 47000,
+                  'text': '同一作品的第二段引用应当被去重',
+                },
+              ]),
+            },
+          ],
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilterChip, '如何做预算复核'));
+    await tester.pumpAndSettle();
+    expect(find.text('关联作品 · 1'), findsOneWidget);
+    expect(find.text('新手预算避坑指南'), findsOneWidget);
+    expect(find.text('00:16 – 00:20'), findsNothing);
+    expect(find.text('00:41 – 00:47'), findsNothing);
+    expect(find.text('这是一句很长的逐字稿内容不应替代作品标题'), findsNothing);
+    expect(find.text('同一作品的第二段引用应当被去重'), findsNothing);
   });
 }

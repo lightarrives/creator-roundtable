@@ -1110,6 +1110,74 @@ class CreatorSyncLogEntry {
         text: text ?? this.text,
         state: state ?? this.state,
       );
+
+  Map<String, Object?> toJson() => {
+        'time': time,
+        'tag': tag,
+        'text': text,
+        'state': state.name,
+      };
+
+  static CreatorSyncLogEntry? fromJson(
+    Object? raw, {
+    bool settleActive = false,
+  }) {
+    if (raw is! Map) return null;
+    final text = '${raw['text'] ?? ''}'.trim();
+    if (text.isEmpty) return null;
+    final time = '${raw['time'] ?? ''}';
+    final tag = '${raw['tag'] ?? ''}';
+    final stateName = '${raw['state'] ?? ''}';
+    var state = switch (stateName) {
+      'active' => CreatorSyncLogState.active,
+      'error' => CreatorSyncLogState.error,
+      _ => CreatorSyncLogState.done,
+    };
+    if (settleActive && state == CreatorSyncLogState.active) {
+      state = CreatorSyncLogState.done;
+    }
+    return CreatorSyncLogEntry(
+      time: time,
+      tag: tag,
+      text: text,
+      state: state,
+    );
+  }
+}
+
+void appendCreatorSyncLogEntry(
+  List<CreatorSyncLogEntry> logs, {
+  required String time,
+  required String tag,
+  required String text,
+  required CreatorSyncLogState state,
+  int maxEntries = 200,
+}) {
+  final isPortraitLane = tag == '形象';
+  int? sameLaneLastIndex;
+  for (var i = logs.length - 1; i >= 0; i--) {
+    final entry = logs[i];
+    if ((entry.tag == '形象') != isPortraitLane) continue;
+    sameLaneLastIndex ??= i;
+    if (entry.state == CreatorSyncLogState.active) {
+      logs[i] = entry.copyWith(state: CreatorSyncLogState.done);
+    }
+  }
+  if (sameLaneLastIndex != null &&
+      sameLaneLastIndex == logs.length - 1 &&
+      logs[sameLaneLastIndex].text == text) {
+    logs[sameLaneLastIndex] = logs[sameLaneLastIndex].copyWith(state: state);
+    return;
+  }
+  logs.add(CreatorSyncLogEntry(
+    time: time,
+    tag: tag,
+    text: text,
+    state: state,
+  ));
+  if (logs.length > maxEntries) {
+    logs.removeRange(0, logs.length - maxEntries);
+  }
 }
 
 enum CreatorSyncVisualStatus { idle, running, success, failed }

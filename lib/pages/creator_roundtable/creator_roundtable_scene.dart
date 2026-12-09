@@ -22,15 +22,17 @@ class RoundtableGeometry {
   static final _sinPitch = math.sin(_pitch);
   static final _cosPitch = math.cos(_pitch);
 
+  // All 8 seats form a symmetric audience-facing horseshoe around the back and
+  // upper sides of the table so nobody sits with their back to the viewer.
   static const _chairCenters = [
-    Offset(0, -1.85),
-    Offset(-2.42, -.58),
-    Offset(2.42, -.58),
-    Offset(-1.13, -1.53),
-    Offset(1.13, -1.53),
-    Offset(-1.38, 1.02),
-    Offset(1.38, 1.02),
-    Offset(0, 1.48),
+    Offset(-0.56, -1.80),
+    Offset(0.56, -1.80),
+    Offset(-1.62, -1.52),
+    Offset(1.62, -1.52),
+    Offset(-2.05, -0.74),
+    Offset(2.05, -0.74),
+    Offset(-2.12, 0.04),
+    Offset(2.12, 0.04),
   ];
 
   Offset _project(Offset ground, double height) {
@@ -62,9 +64,7 @@ class RoundtableGeometry {
   Rect badge(int slot) {
     final head = _project(_chair(slot), 2.04);
     return Rect.fromCenter(
-      // The centered foreground label would cover the far-center face.
-      center: head +
-          (slot == 7 ? const Offset(.085, -.013) : const Offset(0, -.034)),
+      center: head + const Offset(0, -.034),
       width: .098,
       height: .048,
     );
@@ -135,10 +135,10 @@ class RoundtableGeometry {
   }
 
   Rect chairShadow(int slot) {
-    final chair = _chair(slot);
-    final center = _project(chair, 0);
-    final edge = _project(chair + const Offset(.58, 0), 0);
-    final near = _project(chair + const Offset(0, .36), 0);
+    final anchor = _chair(slot) + const Offset(0, -.06);
+    final center = _project(anchor, 0);
+    final edge = _project(anchor + const Offset(.70, 0), 0);
+    final near = _project(anchor + const Offset(0, .44), 0);
     return Rect.fromCenter(
       center: center,
       width: (edge.dx - center.dx) * 2,
@@ -169,9 +169,9 @@ class RoundtableGeometry {
   }
 
   Rect get tableShadow {
-    final center = _project(Offset(0, .14 * tableScale), 0);
-    final edge = _project(Offset(1.65 * tableScale, .14 * tableScale), 0);
-    final near = _project(Offset(0, 1.10 * tableScale), 0);
+    final center = _project(Offset(0, .18 * tableScale), 0);
+    final edge = _project(Offset(1.78 * tableScale, .18 * tableScale), 0);
+    final near = _project(Offset(0, 1.22 * tableScale), 0);
     return Rect.fromCenter(
       center: center,
       width: (edge.dx - center.dx) * 2,
@@ -243,16 +243,25 @@ class _CreatorRoundtableSceneState extends State<CreatorRoundtableScene> {
             );
         Widget tableFootShadow(int side) {
           final foot = geometry.tableFoot(side);
-          // A small penumbra keeps the contact line on the base as it scales.
           final shadow = Rect.fromCenter(
-            center: foot.center + Offset(0, foot.height * .07),
-            width: foot.width * 1.45,
-            height: foot.height * 1.55,
+            center: foot.center + Offset(0, foot.height * .14),
+            width: foot.width * 1.85,
+            height: foot.height * 1.95,
           );
           return positioned(
             ValueKey('roundtable-foot-shadow-$side'),
             shadow,
-            const RoundtableFloorShadow(opacity: .72, falloffStart: .54),
+            const Stack(fit: StackFit.expand, children: [
+              RoundtableFloorShadow(opacity: .34, falloffStart: .18),
+              Align(
+                alignment: Alignment(0, .06),
+                child: FractionallySizedBox(
+                  widthFactor: .70,
+                  heightFactor: .62,
+                  child: RoundtableFloorShadow(opacity: .52, falloffStart: .45),
+                ),
+              ),
+            ]),
           );
         }
 
@@ -282,7 +291,7 @@ class _CreatorRoundtableSceneState extends State<CreatorRoundtableScene> {
                     const ValueKey('roundtable-table-shadow'),
                     geometry.tableShadow,
                     const RoundtableFloorShadow(
-                        opacity: .30, falloffStart: .16)),
+                        opacity: .48, falloffStart: .24)),
                 for (final side in const [-1, 1]) tableFootShadow(side),
                 for (final slot in widget.badges.keys)
                   if (widget.portraits[slot] != null)
@@ -294,7 +303,7 @@ class _CreatorRoundtableSceneState extends State<CreatorRoundtableScene> {
                           portrait: widget.portraits[slot],
                           shadowOnly: true,
                         )),
-                for (final slot in const [0, 3, 4, 1, 2])
+                for (final slot in const [0, 1, 2, 3, 4, 5, 6, 7])
                   if (widget.badges.containsKey(slot)) person(slot),
                 AnimatedPositioned.fromRect(
                   rect: art,
@@ -303,22 +312,38 @@ class _CreatorRoundtableSceneState extends State<CreatorRoundtableScene> {
                   child: IgnorePointer(
                     child: AnimatedSwitcher(
                       duration: duration,
-                      child: Image.asset(
-                        ClientAssets.path(
-                            'assets/images/creator_roundtable_table_${geometry.tier}.webp'),
-                        key: ValueKey('roundtable-table-${geometry.tier}'),
-                        width: art.width,
-                        height: art.height,
-                        fit: BoxFit.fill,
-                        filterQuality: FilterQuality.medium,
-                        excludeFromSemantics: true,
-                        gaplessPlayback: true,
-                      ),
+                      child: () {
+                        Widget tableAsset() => Image.asset(
+                              ClientAssets.path(
+                                  'assets/images/creator_roundtable_table_${geometry.tier}.webp'),
+                              width: art.width,
+                              height: art.height,
+                              fit: BoxFit.fill,
+                              filterQuality: FilterQuality.medium,
+                              excludeFromSemantics: true,
+                              gaplessPlayback: true,
+                            );
+                        return Stack(
+                          key: ValueKey('roundtable-table-${geometry.tier}'),
+                          clipBehavior: Clip.none,
+                          fit: StackFit.expand,
+                          children: [
+                            RoundtableSilhouetteShadow(
+                              opacity: .82,
+                              maskStart: .64,
+                              maskEnd: .70,
+                              dyFactor: .005,
+                              blurX: 3.8,
+                              blurY: 2.0,
+                              child: tableAsset(),
+                            ),
+                            tableAsset(),
+                          ],
+                        );
+                      }(),
                     ),
                   ),
                 ),
-                for (final slot in const [5, 6, 7])
-                  if (widget.badges.containsKey(slot)) person(slot),
                 for (final entry in widget.badges.entries)
                   positioned(
                     ValueKey('roundtable-seat-${entry.key}'),

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -173,7 +174,8 @@ void main() {
         expect(ascii.decode(bytes.take(5).toList()), '%PDF-');
       } else if (kind == CreatorAssetKind.web) {
         final html = utf8.decode(bytes);
-        expect(html, contains('href="#e0"'));
+        expect(html, contains('id="e0"'));
+        expect(html, isNot(contains('class="cite"')));
         expect(html, contains('&lt;script&gt;'));
         expect(RegExp('<script>').allMatches(html), hasLength(1));
         expect(RegExp('<input type="checkbox"').allMatches(html), hasLength(2));
@@ -182,8 +184,17 @@ void main() {
         expect(html, contains('creator-roundtable-checklist:'));
       } else {
         final expanded = ZipDecoder().decodeBytes(bytes, verify: true);
-        expect(expanded.files.single.name, 'SKILL.md');
-        expect(utf8.decode(expanded.files.single.content), contains('## 停止条件'));
+        final names = expanded.files.map((f) => f.name).toList();
+        expect(
+            names,
+            containsAll([
+              'SKILL.md',
+              'references/knowledge.md',
+              'references/cases.md',
+              'templates/output.md',
+            ]));
+        final skillFile = expanded.files.firstWhere((f) => f.name == 'SKILL.md');
+        expect(utf8.decode(skillFile.content), contains('## 停止条件'));
       }
       final path = Platform.environment['ROUNDTABLE_TEST_ARTIFACTS'];
       if (path != null) {
@@ -249,13 +260,16 @@ void main() {
       final String output = switch (kind) {
         CreatorAssetKind.ebook => latin1.decode(bytes),
         CreatorAssetKind.web => utf8.decode(bytes),
-        CreatorAssetKind.skill => utf8.decode(
-            ZipDecoder().decodeBytes(bytes, verify: true).files.single.content),
+        CreatorAssetKind.skill => utf8.decode(ZipDecoder()
+            .decodeBytes(bytes, verify: true)
+            .files
+            .firstWhere((f) => f.name == 'SKILL.md')
+            .content),
       };
       if (kind == CreatorAssetKind.ebook) {
         expect(output, contains('/S/GoTo/D(sources)'));
         for (final anchor in ['source-0', 'source-1']) {
-          expect(output, contains('/S/GoTo/D($anchor)'));
+          expect(output, isNot(contains('/S/GoTo/D($anchor)')));
           expect(output, contains('($anchor)<</D['));
         }
       }
@@ -341,7 +355,7 @@ void main() {
       throwsA(isA<CreatorWorkflowException>().having(
         (error) => error.message,
         'message',
-        contains('补充来源或调整资产名称'),
+        contains('请补充更多作品或选择更多博主后重试'),
       )),
     );
     expect(modelRequests, 1);
@@ -374,6 +388,7 @@ void main() {
       kind: CreatorAssetKind.ebook,
       title: '付费验证',
       experts: [expert],
+      enableReview: true,
       onLog: logs.add,
       complete: (instruction, input) async {
         calls++;
@@ -428,6 +443,7 @@ void main() {
         kind: CreatorAssetKind.ebook,
         title: '付费验证',
         experts: [expert],
+        enableReview: true,
         complete: (_, __) async {
           calls++;
           if (calls == 1 || calls == 3) {
@@ -467,6 +483,7 @@ void main() {
         kind: CreatorAssetKind.ebook,
         title: '付费验证',
         experts: [expert],
+        enableReview: true,
         complete: (_, __) async {
           calls++;
           if (calls == 1) {
@@ -499,10 +516,52 @@ void main() {
     expect(calls, 3);
   });
 
+  test('默认仅单轮生成且支持自定义生成提示词', () async {
+    var calls = 0;
+    String? seenInstruction;
+    final draft = await generateCreatorAssetDraft(
+      kind: CreatorAssetKind.ebook,
+      title: '测试手册',
+      experts: [expert],
+      customPrompt: '只保留关键步骤并严格按 JSON 输出',
+      complete: (instruction, _) async {
+        calls++;
+        seenInstruction = instruction;
+        return jsonEncode({
+          'sections': [
+            for (final heading in CreatorAssetKind.ebook.sections)
+              {
+                'heading': heading,
+                'text': '依据原文生成内容',
+                'evidence_ids': ['e1'],
+              },
+          ],
+        });
+      },
+    );
+    expect(calls, 1);
+    expect(seenInstruction, '只保留关键步骤并严格按 JSON 输出');
+    expect(draft.sections, hasLength(CreatorAssetKind.ebook.sections.length));
+  });
+
   test('紧凑时间码正确格式化小时、分钟与图文证据位置', () {
+    expect(creatorShortTimecode(15620), '00:16');
+    expect(creatorShortTimecode(59600), '01:00');
     expect(
       creatorCompactEvidenceLocation({'start_ms': 1200, 'end_ms': 65400}),
       '00:01 – 01:05',
+    );
+    expect(
+      creatorCompactEvidenceLocation({'start_ms': 15620, 'end_ms': 15800}),
+      '00:16',
+    );
+    expect(
+      creatorEvidenceLocation({'start_ms': 15620, 'end_ms': 15620}),
+      '00:16',
+    );
+    expect(
+      creatorEvidenceLocation({'start_ms': 15620, 'end_ms': 20100}),
+      '00:16 – 00:20',
     );
     expect(
       creatorCompactEvidenceLocation({'start_ms': 3661000, 'end_ms': 3725000}),
@@ -511,5 +570,284 @@ void main() {
     expect(creatorCompactEvidenceLocation({'image_number': 3}), '第 3 张图片');
     expect(creatorCompactEvidenceLocation({'paragraph_number': 2}), '正文第 2 段');
     expect(creatorCompactEvidenceLocation(const {}), '原作品');
+  });
+
+  test('renderCreatorAsset 去除章节内重复引用并在文末按作品去重展示来源', () async {
+    const url = 'https://www.douyin.com/video/1234567890123456789';
+    const untitledUrl = 'https://www.douyin.com/video/9876543210987654321';
+    final CreatorAssetDraft webDraft = (
+      sections: [
+        for (final heading in CreatorAssetKind.web.sections)
+          (
+            heading: heading,
+            text: heading == '检查清单' ? '- 核对预算条目' : '正文内容',
+            ids: const ['titled', 'titled_dup', 'legacy'],
+          ),
+      ],
+      sources: {
+        'titled': {
+          'id': 'titled',
+          'work_id': 'w1',
+          'title': '预算复核\n  实战指南',
+          'start_ms': 15620,
+          'end_ms': 20100,
+          'text': '这是逐字稿原文',
+          'url': url,
+        },
+        'titled_dup': {
+          'id': 'titled_dup',
+          'work_id': 'w1',
+          'title': '预算复核\n  实战指南',
+          'start_ms': 41000,
+          'end_ms': 47000,
+          'text': '同一作品的第二段内容',
+          'url': url,
+        },
+        'legacy': {
+          'id': 'legacy',
+          'work_id': 'w2',
+          'start_ms': 15620,
+          'end_ms': 15800,
+          'text': '无标题历史原文',
+          'url': untitledUrl,
+        },
+      },
+    );
+    final webHtml = utf8.decode(
+      await renderCreatorAsset(CreatorAssetKind.web, '预算页面', webDraft),
+    );
+    final escapedUrl = const HtmlEscape().convert(url);
+    final escapedUntitledUrl = const HtmlEscape().convert(untitledUrl);
+    expect(webHtml, isNot(contains('class="cite"')));
+    expect(webHtml, contains('参考 2 篇作品'));
+    expect(
+      webHtml,
+      contains('[1] <a href="$escapedUrl">《预算复核 实战指南》</a>'),
+    );
+    expect(webHtml, contains('[2] <a href="$escapedUntitledUrl">00:16</a>'));
+    expect(webHtml, isNot(contains('id="e2"')));
+    expect(webHtml, isNot(contains('00:16 – 00:20')));
+
+    final CreatorAssetDraft ebookDraft = (
+      sections: [
+        for (final heading in CreatorAssetKind.ebook.sections)
+          (
+            heading: heading,
+            text: '正文内容',
+            ids: const ['titled', 'titled_dup', 'legacy'],
+          ),
+      ],
+      sources: webDraft.sources,
+    );
+    final ebookBytes =
+        await renderCreatorAsset(CreatorAssetKind.ebook, '预算手册', ebookDraft);
+    verifyRenderedCreatorAsset(CreatorAssetKind.ebook, ebookBytes);
+    expect(latin1.decode(ebookBytes), contains(url));
+
+    final CreatorAssetDraft skillDraft = (
+      sections: [
+        for (final heading in CreatorAssetKind.skill.sections)
+          (
+            heading: heading,
+            text: '步骤内容',
+            ids: const ['titled', 'titled_dup'],
+          ),
+      ],
+      sources: {
+        'titled': webDraft.sources['titled']!,
+        'titled_dup': webDraft.sources['titled_dup']!,
+      },
+    );
+    final skillBytes =
+        await renderCreatorAsset(CreatorAssetKind.skill, '预算技能', skillDraft);
+    final skillMd = utf8.decode(
+      ZipDecoder()
+          .decodeBytes(skillBytes, verify: true)
+          .files
+          .firstWhere((f) => f.name == 'SKILL.md')
+          .content,
+    );
+    expect(skillMd, isNot(contains('引用出处：')));
+    expect(skillMd, contains('[1] [《预算复核 实战指南》]($url)'));
+    expect(skillMd, isNot(contains('[2]')));
+  });
+
+  test('三类资产在生成提示词与成品排版上具备明显区分度', () async {
+    final prompts = <CreatorAssetKind, String>{};
+    for (final kind in CreatorAssetKind.values) {
+      await generateCreatorAssetDraft(
+        kind: kind,
+        title: '通用标题',
+        experts: [expert],
+        complete: (instruction, payload) async {
+          final input = payload as Map;
+          if (!input.containsKey('required')) return '{"approved":true}';
+          prompts[kind] = instruction;
+          return jsonEncode({
+            'sections': [
+              for (final heading in kind.sections)
+                {
+                  'heading': heading,
+                  'text': switch (heading) {
+                    '里程碑' => '阶段一：先核对历史凭证\n阶段二：完成负责人签字',
+                    '指标' => '准确率：全部凭证可追溯\n时效性：当天完成核对',
+                    '使用时机' => '当团队需要核对月度项目支出时触发。',
+                    _ => '【核心原则】\n- 先核对已有支出',
+                  },
+                  'evidence_ids': ['e1'],
+                },
+            ],
+          });
+        },
+      );
+    }
+    for (final kind in CreatorAssetKind.values) {
+      expect(prompts[kind], contains('学习者'));
+      expect(prompts[kind], contains('分类清晰'));
+    }
+    expect(prompts[CreatorAssetKind.ebook], contains('学习电子书'));
+    expect(prompts[CreatorAssetKind.web], contains('知识作战网页'));
+    expect(prompts[CreatorAssetKind.skill], contains('Agent Skill'));
+
+    final webHtml = utf8.decode(await renderCreatorAsset(
+      CreatorAssetKind.web,
+      '预算看板',
+      (
+        sections: [
+          (heading: '概览', text: '第一段说明\n第二段说明', ids: const ['e1']),
+          (heading: '里程碑', text: '阶段一：核对凭证\n阶段二：复盘汇总', ids: const ['e1']),
+          (heading: '指标', text: '覆盖率：100%核查\n准确率：零遗漏', ids: const ['e1']),
+          (heading: '检查清单', text: '- 核对收据\n- 确认审批', ids: const ['e1']),
+        ],
+        sources: {'e1': source},
+      ),
+    ));
+    expect(webHtml, contains('class="timeline"'));
+    expect(webHtml, contains('<h3>阶段一</h3>'));
+    expect(webHtml, contains('class="metric-grid"'));
+    expect(webHtml, contains('<h3>覆盖率</h3>'));
+    expect(webHtml, contains('已完成 0 / 2 项'));
+
+    final skillMd = utf8.decode(
+      ZipDecoder()
+          .decodeBytes(
+            await renderCreatorAsset(
+              CreatorAssetKind.skill,
+              '预算技能',
+              (
+                sections: [
+                  for (final heading in CreatorAssetKind.skill.sections)
+                    (
+                      heading: heading,
+                      text: heading == '使用时机'
+                          ? '- 当团队需要核对项目预算时触发\n不适用：非财务类咨询'
+                          : '步骤内容',
+                      ids: const ['e1'],
+                    ),
+                ],
+                sources: {'e1': source},
+              ),
+            ),
+            verify: true,
+          )
+          .files
+          .firstWhere((f) => f.name == 'SKILL.md')
+          .content,
+    );
+    expect(skillMd, contains('description: 当团队需要核对项目预算时触发'));
+  });
+
+  test('网页资产支持搜索、专题折叠、对比表、复制卡片、自测问答与行内笔记', () async {
+    final html = utf8.decode(await renderCreatorAsset(
+      CreatorAssetKind.web,
+      'AI 实战看板',
+      (
+        sections: [
+          (
+            heading: '概览',
+            text: '## 核心原则\n'
+                '先验证付费意愿再写代码。\n'
+                'Q: 什么时候开始收费？ | A: 找到第一个愿意解决痛点的用户时就可以试收定金。',
+            ids: const ['e1'],
+          ),
+          (
+            heading: '里程碑',
+            text: '【准备期】\n'
+                '阶段一：先找 5 位真实客户深聊痛点\n'
+                '提示词：请帮我把这段访谈逐字稿提炼成 3 个核心付费痛点。\n'
+                '```bash\nflutter analyze\n```',
+            ids: const ['e1'],
+          ),
+          (
+            heading: '指标',
+            text: '维度 | 方案A | 方案B\n'
+                '--- | --- | ---\n'
+                '验证速度 | 1天 | 2周\n'
+                '问：无代码也能验证吗？ | 答：可以，先用表单或人工交付跑通闭环。',
+            ids: const ['e1'],
+          ),
+          (
+            heading: '检查清单',
+            text: '- 完成 5 次客户访谈\n- 确认首笔定金方案',
+            ids: const ['e1'],
+          ),
+        ],
+        sources: {'e1': source},
+      ),
+    ));
+
+    expect(RegExp('<script>').allMatches(html), hasLength(1));
+    expect(html, contains('id="search-input"'));
+    expect(html, contains('id="toggle-all-btn"'));
+    expect(html, contains('class="topic-card"'));
+    expect(html, contains('class="copy-box"'));
+    expect(html, contains('class="copy-btn"'));
+    expect(html, contains('class="compare-table"'));
+    expect(html, contains('<th>维度</th><th>方案A</th><th>方案B</th>'));
+    expect(html, contains('class="quiz-card"'));
+    expect(html, contains('class="check-note"'));
+  });
+
+  test('技能资产打包完整多文件结构并校验安全路径', () async {
+    final bytes = await renderCreatorAsset(
+      CreatorAssetKind.skill,
+      'AI Validate Workflow',
+      (
+        sections: [
+          for (final heading in CreatorAssetKind.skill.sections)
+            (
+              heading: heading,
+              text: switch (heading) {
+                '使用时机' => '当用户要验证创业点子可行性时触发',
+                '输入' => '目标客群：一句话描述用户\n预算：可投入时间与资金',
+                '输出格式' => '## 验证报告\n- 结论\n- 下一步',
+                '示例' => '输入：我想做 AI 播客剪辑工具 → 输出：先找 3 位播客主实测。',
+                '停止条件' => '缺少真实痛点描述时立即停止并追问用户',
+                _ => '$heading 详细规范',
+              },
+              ids: const ['e1'],
+            ),
+        ],
+        sources: {'e1': source},
+      ),
+    );
+    verifyRenderedCreatorAsset(CreatorAssetKind.skill, bytes);
+    final files = ZipDecoder().decodeBytes(bytes, verify: true).files;
+    final byName = {for (final f in files) f.name: utf8.decode(f.content)};
+
+    expect(byName['SKILL.md'], contains('name: ai-validate-workflow'));
+    expect(byName['SKILL.md'], contains('## 参考文件'));
+    expect(byName['references/knowledge.md'], contains(source['text'] as String));
+    expect(byName['references/cases.md'], contains('先找 3 位播客主实测'));
+    expect(byName['templates/output.md'], contains('## 验证报告'));
+
+    final unsafeArchive = Archive()
+      ..addFile(ArchiveFile.string('SKILL.md', '## 停止条件\nok'))
+      ..addFile(ArchiveFile.string('../evil.md', 'bad'));
+    final unsafeBytes = Uint8List.fromList(ZipEncoder().encode(unsafeArchive));
+    expect(
+      () => verifyRenderedCreatorAsset(CreatorAssetKind.skill, unsafeBytes),
+      throwsA(isA<CreatorWorkflowException>()),
+    );
   });
 }

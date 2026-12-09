@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_expert_workflow.dart';
+import 'package:creator_roundtable/pages/creator_roundtable/creator_roundtable_style.dart';
 import 'package:creator_roundtable/pages/local_workspace/services/local_workspace_store.dart';
 
 void main() {
@@ -413,9 +414,15 @@ void main() {
         store.resumeCreatorAssetJob(job, 'web'), throwsStateError);
     await store
         .checkpointCreatorAssetCandidate(job, 'web', {'sections': <Object>[]});
-    await store.failCreatorJob(job, '复核服务中断');
-    expect(
-        (await store.lastResumableCreatorAssetJob('web'))?['stage'], 'review');
+    await store.checkpointCreatorAssetCandidate(job, 'web', {
+      'sections': [
+        {'heading': '概览'}
+      ],
+    });
+    await store.failCreatorJob(job, '核对服务中断');
+    final reviewed = (await store.lastResumableCreatorAssetJob('web'))!;
+    expect(reviewed['stage'], 'review');
+    expect(reviewed['result_payload'], contains('概览'));
     await store.resumeCreatorAssetJob(job, 'web');
     await store.rejectCreatorAssetCandidate(job, 'web');
     await store.failCreatorJob(job, '复核拒绝');
@@ -639,5 +646,64 @@ void main() {
     final updated = (await store.creatorProfiles()).single;
     expect(updated['name'], '新昵称');
     expect(updated['avatar_url'], 'https://p3.douyinpic.com/test.png');
+  });
+
+  test('同步与蒸馏日志落盘并在重启重新打开数据库后恢复，超过上限自动裁剪', () async {
+    final directory =
+        await Directory.systemTemp.createTemp('creator-activity-logs-');
+    final path = '${directory.path}/roundtable.db';
+    var store =
+        await LocalWorkspaceStore.open(factory: databaseFactoryFfi, path: path);
+    addTearDown(() async {
+      if (store.db.isOpen) await store.db.close();
+      await directory.delete(recursive: true);
+    });
+
+    final creatorId = (await store.importCreatorWorks(
+      {'id': 'log-author', 'name': '日志博主'},
+      [
+        {'id': '1234567890123456789', 'title': '作品'}
+      ],
+    ))
+        .creatorId;
+
+    final entries = [
+      for (var i = 0; i < 205; i++)
+        CreatorSyncLogEntry(
+          time: '14:55:${(i % 60).toString().padLeft(2, '0')}',
+          tag: i == 204 ? '蒸馏' : '同步',
+          text: '日志条目 $i',
+          state: i == 204
+              ? CreatorSyncLogState.active
+              : i == 203
+                  ? CreatorSyncLogState.error
+                  : CreatorSyncLogState.done,
+        ).toJson(),
+    ];
+    await store.saveCreatorActivityLogs(creatorId, entries);
+
+    // Simulate app restart by closing and reopening the database.
+    await store.db.close();
+    store =
+        await LocalWorkspaceStore.open(factory: databaseFactoryFfi, path: path);
+
+    final loaded = await store.loadAllCreatorActivityLogs();
+    expect(loaded[creatorId], isNotNull);
+    final restored = [
+      for (final raw in loaded[creatorId]!)
+        CreatorSyncLogEntry.fromJson(raw, settleActive: true)!,
+    ];
+    expect(restored.length, 200);
+    expect(restored.first.text, '日志条目 5');
+    expect(restored.last.text, '日志条目 204');
+    expect(restored.last.tag, '蒸馏');
+    // Unfinished active entries settle to done after restart.
+    expect(restored.last.state, CreatorSyncLogState.done);
+    expect(restored[restored.length - 2].state, CreatorSyncLogState.error);
+
+    // Deleting the creator cascades and removes its logs.
+    await store.db
+        .delete('creator_profiles', where: 'id = ?', whereArgs: [creatorId]);
+    expect(await store.loadCreatorActivityLogs(creatorId), isEmpty);
   });
 }

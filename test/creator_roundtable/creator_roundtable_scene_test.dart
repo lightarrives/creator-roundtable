@@ -16,9 +16,21 @@ void main() {
       expect(geometry.tableScale, greaterThanOrEqualTo(previous));
       previous = geometry.tableScale;
       expect(geometry.seat(7).height, greaterThan(geometry.seat(5).height));
-      expect(geometry.seat(5).height, greaterThan(geometry.seat(1).height));
-      expect(geometry.seat(1).height, greaterThan(geometry.seat(0).height));
+      expect(geometry.seat(5).height, greaterThan(geometry.seat(3).height));
+      expect(geometry.seat(3).height, greaterThan(geometry.seat(1).height));
       expect(geometry.seat(7).bottom, greaterThan(geometry.seat(5).bottom));
+      expect(geometry.seat(5).bottom, greaterThan(geometry.seat(3).bottom));
+      expect(geometry.seat(3).bottom, greaterThan(geometry.seat(1).bottom));
+      for (final pair in const [(0, 1), (2, 3), (4, 5), (6, 7)]) {
+        expect(
+          geometry.seat(pair.$1).center.dx + geometry.seat(pair.$2).center.dx,
+          closeTo(1.0, 1e-6),
+        );
+        expect(
+          geometry.seat(pair.$1).bottom,
+          closeTo(geometry.seat(pair.$2).bottom, 1e-6),
+        );
+      }
       final bounds = const Rect.fromLTWH(0, 0, 1, 1);
       for (var slot = 0; slot < 8; slot++) {
         for (final rect in [geometry.seat(slot), geometry.badge(slot)]) {
@@ -40,6 +52,27 @@ void main() {
         greaterThan(RoundtableGeometry(3).tableScale));
     expect(RoundtableGeometry(7).tableScale,
         greaterThan(RoundtableGeometry(6).tableScale));
+  });
+
+  test('席位地面投影覆盖脚底接触点，桌影与桌脚投影保持在场景内', () {
+    const bounds = Rect.fromLTWH(0, 0, 1, 1);
+    for (final count in [1, 4, 8]) {
+      final geometry = RoundtableGeometry(count);
+      expect(bounds.contains(geometry.tableShadow.topLeft), isTrue);
+      expect(bounds.contains(geometry.tableShadow.bottomRight), isTrue);
+      for (final side in const [-1, 1]) {
+        final foot = geometry.tableFoot(side);
+        expect(bounds.contains(foot.topLeft), isTrue);
+        expect(bounds.contains(foot.bottomRight), isTrue);
+      }
+      for (var slot = 0; slot < 8; slot++) {
+        final shadow = geometry.chairShadow(slot);
+        final contact = geometry.seat(slot).bottomCenter;
+        expect(shadow.contains(contact), isTrue, reason: 'slot=$slot');
+        expect(bounds.contains(shadow.topLeft), isTrue);
+        expect(bounds.contains(shadow.bottomRight), isTrue);
+      }
+    }
   });
 
   test('少人时镜头拉近，宽窄窗口都能容纳入座人物和名牌', () {

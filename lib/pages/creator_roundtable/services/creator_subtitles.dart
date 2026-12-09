@@ -28,7 +28,7 @@ List<CreatorSubtitle> parseCreatorSubtitles(String source) {
     final start = _timestamp(match.group(1)!);
     final end = _timestamp(match.group(2)!);
     final content = lines.skip(index + 1).join('\n').trim();
-    if (end <= start || content.isEmpty || content.length > 10000) {
+    if (end < start || content.isEmpty || content.length > 10000) {
       throw const FormatException('字幕片段缺少有效时间范围或文字。');
     }
     segments.add((startMs: start, endMs: end, text: content));
@@ -55,6 +55,17 @@ String creatorTimecode(int milliseconds) {
       '${two(duration.inSeconds.remainder(60))}.$fraction';
 }
 
+String creatorShortTimecode(int milliseconds) {
+  final totalSeconds = milliseconds <= 0 ? 0 : (milliseconds + 500) ~/ 1000;
+  final hours = totalSeconds ~/ 3600;
+  final minutes = (totalSeconds % 3600) ~/ 60;
+  final seconds = totalSeconds % 60;
+  String two(int value) => value.toString().padLeft(2, '0');
+  return hours > 0
+      ? '$hours:${two(minutes)}:${two(seconds)}'
+      : '${two(minutes)}:${two(seconds)}';
+}
+
 String creatorEvidenceLocation(Map source) {
   if (source['image_number'] case final int image) return '第 $image 张图片';
   if (source['paragraph_number'] case final int paragraph) {
@@ -62,26 +73,21 @@ String creatorEvidenceLocation(Map source) {
   }
   final start = source['start_ms'] as int?;
   final end = source['end_ms'] as int?;
-  if (start == null || end == null) return '原作品';
-  return '${creatorTimecode(start)} – ${creatorTimecode(end)}';
+  if (start == null || end == null || start < 0 || end < start) return '原作品';
+  final startText = creatorShortTimecode(start);
+  final endText = creatorShortTimecode(end);
+  return startText == endText ? startText : '$startText – $endText';
 }
 
-String creatorCompactEvidenceLocation(Map source) {
-  if (source['image_number'] != null || source['paragraph_number'] != null) {
-    return creatorEvidenceLocation(source);
-  }
-  final start = source['start_ms'] as int?;
-  final end = source['end_ms'] as int?;
-  if (start == null || end == null) return creatorEvidenceLocation(source);
-  String fmt(int ms) {
-    final d = Duration(milliseconds: ms);
-    String two(int v) => v.toString().padLeft(2, '0');
-    final m = two(d.inMinutes.remainder(60));
-    final s = two(d.inSeconds.remainder(60));
-    return d.inHours > 0 ? '${d.inHours}:$m:$s' : '$m:$s';
-  }
+String creatorCompactEvidenceLocation(Map source) =>
+    creatorEvidenceLocation(source);
 
-  return '${fmt(start)} – ${fmt(end)}';
+String normalizeCreatorWorkTitle(Object? raw) =>
+    raw is String ? raw.replaceAll(RegExp(r'\s+'), ' ').trim() : '';
+
+String creatorEvidenceDisplayTitle(Map source) {
+  final title = normalizeCreatorWorkTitle(source['title']);
+  return title.isNotEmpty ? title : '${source['text'] ?? ''}'.trim();
 }
 
 List<String> creatorArticleParagraphs(Map metadata) =>

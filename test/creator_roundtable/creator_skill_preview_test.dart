@@ -49,4 +49,28 @@ void main() {
     expect(find.text('全文'), findsOneWidget);
     expect(find.text(text), findsOneWidget);
   });
+
+  testWidgets('支持在多文件技能包内切换预览不同文件', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      home: CreatorSkillPreview(
+        title: '多文件技能',
+        content: '## 停止条件\n缺少数据停止',
+        files: const {
+          'SKILL.md': '## 停止条件\n缺少数据停止\n\n## 参考文件\n见 references/knowledge.md',
+          'references/knowledge.md': '# 精华索引\n\n## 《第一期视频》\n核心做法要点',
+        },
+        onDownload: () {},
+      ),
+    ));
+
+    expect(find.text('技能 · SKILL.md'), findsOneWidget);
+    expect(find.text('references/knowledge.md'), findsOneWidget);
+
+    await tester.tap(find.text('references/knowledge.md'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('技能 · references/knowledge.md'), findsOneWidget);
+    expect(find.text('《第一期视频》'), findsOneWidget);
+    expect(find.text('核心做法要点'), findsOneWidget);
+  });
 }

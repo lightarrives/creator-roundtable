@@ -552,6 +552,28 @@ class _CreatorRoundtableGraphState extends State<CreatorRoundtableGraph>
     super.dispose();
   }
 
+  List<Map<String, dynamic>> _dedupeWorkRefs(
+      List<Map<String, dynamic>> rawRefs) {
+    final result = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    for (final source in rawRefs) {
+      final workId = '${source['work_id'] ?? ''}'.trim();
+      final url = '${source['url'] ?? ''}'.trim();
+      final id = '${source['id'] ?? ''}'.trim();
+      final key = workId.isNotEmpty
+          ? 'work:$workId'
+          : url.isNotEmpty
+              ? 'url:$url'
+              : id.isNotEmpty
+                  ? 'id:$id'
+                  : '';
+      if (key.isEmpty || seen.add(key)) {
+        result.add(source);
+      }
+    }
+    return result;
+  }
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
         builder: (context, constraints) =>
@@ -581,9 +603,9 @@ class _CreatorRoundtableGraphState extends State<CreatorRoundtableGraph>
     final precedingEdges = model.precedingEdges;
     final methodRefs = model.methodRefs;
     final scheme = Theme.of(context).colorScheme;
-    final refs = methodRefs[selectedNode] ?? const [];
-    final visibleWorkCount =
-        refs.map((source) => source['work_id']).toSet().length;
+    final rawRefs = methodRefs[selectedNode] ?? const [];
+    final refs = _dedupeWorkRefs(rawRefs);
+    final visibleWorkCount = refs.length;
     final typography = Theme.of(context).textTheme;
 
     Widget relatedWorks(double maxBodyHeight) => DecoratedBox(
@@ -785,30 +807,9 @@ class _CreatorRoundtableGraphState extends State<CreatorRoundtableGraph>
                                     ),
                                   ),
                                 ],
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 6, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: RoundtablePalette.inputFill,
-                                    borderRadius: BorderRadius.circular(5),
-                                  ),
-                                  child: Text(
-                                    creatorCompactEvidenceLocation(source),
-                                    style: const TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w500,
-                                      color: RoundtablePalette.muted,
-                                      fontFeatures: [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                      height: 1.2,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 5),
                                 RoundtableCitationExcerpt(
                                   excerpt: Text(
-                                    "${source['text']}",
+                                    creatorEvidenceDisplayTitle(source),
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(

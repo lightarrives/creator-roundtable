@@ -43,6 +43,28 @@ class _RoundtableStore extends Fake implements LocalWorkspaceStore {
   final List<LocalRow> creators;
   final List<LocalRow>? works;
   final List<LocalRow> assets;
+  final Map<String, List<Map<String, Object?>>> _activityLogs = {};
+
+  @override
+  Future<void> saveCreatorActivityLogs(
+    String creatorId,
+    List<Map<String, Object?>> logs, {
+    int maxEntries = 200,
+  }) async {
+    _activityLogs[creatorId] = logs.length > maxEntries
+        ? logs.sublist(logs.length - maxEntries)
+        : List<Map<String, Object?>>.from(logs);
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> loadCreatorActivityLogs(
+          String creatorId) async =>
+      _activityLogs[creatorId] ?? const [];
+
+  @override
+  Future<Map<String, List<Map<String, Object?>>>>
+      loadAllCreatorActivityLogs() async =>
+          Map<String, List<Map<String, Object?>>>.from(_activityLogs);
 
   @override
   Future<List<LocalRow>> creatorProfiles() async => creators;
@@ -1308,14 +1330,14 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     expect(credentials.requested, 1);
-    expect(find.text('正在准备作品证据…'), findsOneWidget);
+    expect(find.text('正在准备作品…'), findsOneWidget);
 
     await tester.tap(find.text('后台处理'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     expect(find.text('单条导入博主'), findsWidgets);
     expect(find.text('蒸馏中'), findsOneWidget);
-    expect(find.text('正在准备作品证据…'), findsNothing);
+    expect(find.text('正在准备作品…'), findsNothing);
     await tester.tap(find.text('+ 添加博主'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
@@ -1327,7 +1349,7 @@ void main() {
     await tester.tap(find.text('查看进度'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
-    expect(find.text('正在准备作品证据…'), findsWidgets);
+    expect(find.text('正在准备作品…'), findsWidgets);
     expect(find.text('收起日志'), findsOneWidget);
     expect(credentials.requested, 1);
     await tester.tap(find.byTooltip('返回博主列表'));
@@ -1335,9 +1357,9 @@ void main() {
 
     credentials.active.complete(null);
     await tester.pumpAndSettle();
-    expect(find.text('蒸馏失败'), findsOneWidget);
+    expect(find.text('需配置模型'), findsOneWidget);
     expect(find.text('蒸馏中'), findsNothing);
-    await tester.tap(find.text('查看原因'));
+    await tester.tap(find.text('去查看'));
     await tester.pumpAndSettle();
     expect(find.textContaining('API Key'), findsWidgets);
     expect(tester.takeException(), isNull);
@@ -1865,7 +1887,7 @@ void main() {
     expect(find.text('继续上次同步'), findsOneWidget);
     expect(find.textContaining('已读取 1 页'), findsOneWidget);
     const help = '按发布时间从新到旧选取作品，跳过已导入的作品。'
-        '更新专家时，所选模型会收到作品证据及已有图谱的规则摘要。';
+        '更新专家时，所选模型会收到作品内容及已有图谱的规则摘要。';
     final info = find.byTooltip(help);
     expect(tester.getTopLeft(info).dx,
         greaterThan(tester.getTopRight(find.text('同步范围')).dx));
@@ -2022,7 +2044,6 @@ void main() {
     final directory = Directory.systemTemp.createTempSync('roundtable-resume-');
     addTearDown(() => directory.deleteSync(recursive: true));
     var requests = 0;
-    var reviews = 0;
     await tester.pumpWidget(ProviderScope(
       overrides: [
         creatorAssetDirectoryProvider.overrideWithValue(() async => directory),
@@ -2046,11 +2067,8 @@ void main() {
                   requests++;
                   final data = payload as Map;
                   expect((data['evidence'] as Map).keys, ['old-evidence']);
-                  if (data.containsKey('sections')) {
-                    if (++reviews == 1) {
-                      throw const CreatorWorkflowException('复核服务暂时不可用');
-                    }
-                    return '{"approved":true}';
+                  if (requests == 1) {
+                    throw const CreatorWorkflowException('模型服务暂时不可用');
                   }
                   expect(data['title'], '原任务名称');
                   return jsonEncode({
@@ -2074,11 +2092,10 @@ void main() {
     await tester.ensureVisible(find.text('继续上次生成'));
     await tester.tap(find.text('继续上次生成'));
     await tester.pumpAndSettle();
-    expect(store.failure, '复核服务暂时不可用');
-    expect(store.candidate, isNotNull);
+    expect(store.failure, '模型服务暂时不可用');
+    expect(store.candidate, isNull);
     expect(store.draft, isNull);
-    expect(requests, 2);
-    expect(reviews, 1);
+    expect(requests, 1);
     store.failure = null;
     await tester.tap(find.text('重试'));
     for (var attempt = 0;
@@ -2092,8 +2109,7 @@ void main() {
     final fileName = store.publishedFile;
     await tester.pumpAndSettle();
     expect(store.resumed, isTrue);
-    expect(requests, 3);
-    expect(reviews, 2);
+    expect(requests, 2);
     expect((store.draft!['sources'] as Map).keys, ['old-evidence']);
     expect(fileName, 'asset-original.html');
     final contents = File('${directory.path}/$fileName').readAsStringSync();
@@ -2127,6 +2143,8 @@ void main() {
     final sourceLabel = find.text('来源博主 *');
     final selectAll = find.widgetWithText(TextButton, '全选');
     expect(find.byType(TextField), findsOneWidget);
+    expect(
+        find.byKey(const ValueKey('roundtable-asset-prompt')), findsNothing);
     expect(tester.getCenter(sourceLabel).dy, tester.getCenter(selectAll).dy);
     expect(tester.getTopRight(sourceLabel).dx, tester.getTopLeft(selectAll).dx);
     expect(tester.getRect(titleField).right,
@@ -2206,7 +2224,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('生成失败'), findsOneWidget);
-    expect(find.text('未通过区块：'), findsOneWidget);
+    expect(find.text('待完善部分：'), findsOneWidget);
     expect(find.textContaining('「案例」缺少原文数据依据'), findsOneWidget);
     expect(find.text('案例'), findsOneWidget);
     expect(find.text('实操清单'), findsOneWidget);
@@ -3277,7 +3295,7 @@ void main() {
     // 首步展示生成形象，同时蒸馏已在后台并行推进
     expect(find.text('生成形象'), findsOneWidget);
     expect(find.textContaining('正在后台生成第 1 席形象'), findsOneWidget);
-    expect(find.text('正在准备作品证据…'), findsOneWidget);
+    expect(find.text('正在准备作品…'), findsOneWidget);
     expect(
       tester.getTopLeft(find.text('生成形象')).dy,
       lessThan(tester.getTopLeft(find.text('保存作品')).dy),
@@ -3351,7 +3369,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     expect(find.text('收起日志'), findsOneWidget);
-    expect(find.text('正在准备作品证据…'), findsWidgets);
+    expect(find.text('正在准备作品…'), findsWidgets);
 
     // 手动可收起日志
     await tester.tap(find.text('收起日志'));
@@ -3447,7 +3465,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('重启后中断任务显示蒸馏未完成并可直接继续，失败任务则展示失败原因与查看原因', (tester) async {
+  testWidgets('重启后中断任务显示已暂停并可直接继续，失败任务则展示失败原因与查看原因', (tester) async {
     SharedPreferences.setMockInitialValues({
       'creator_roundtable.model.v1': jsonEncode(['test', 'gpt-test-a']),
     });
@@ -3477,7 +3495,7 @@ void main() {
       credentials: credentials,
     );
     await _openCreatorPanel(tester);
-    expect(find.text('蒸馏未完成'), findsOneWidget);
+    expect(find.text('已暂停'), findsOneWidget);
     expect(find.text('客户端退出，任务未发布。'), findsNothing);
     expect(find.widgetWithText(TextButton, '继续蒸馏'), findsOneWidget);
 
@@ -3520,31 +3538,50 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('待补充素材'), findsOneWidget);
     expect(find.text('没有可引用的内容，请先添加逐字稿或识别图片文字。'), findsOneWidget);
+    expect(find.text('继续蒸馏'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('不可问博主即使尚无蒸馏任务记录，外层列表也显示未蒸馏或同步未完成状态', (tester) async {
+  testWidgets('不可问博主即使尚无蒸馏任务记录，外层列表也显示已暂停状态并支持直接继续蒸馏', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'creator_roundtable.model.v1': jsonEncode(['test', 'gpt-test-a']),
+    });
+    final credentials = _QueuedSyncCredentials();
     await open(
       tester,
       const Size(1200, 750),
       creators: [
-        {'id': 'a', 'name': '未蒸馏博主', 'work_count': 12},
+        {'id': 'a', 'name': '已暂停博主', 'work_count': 12},
       ],
       works: [
         {
           'id': 'w1',
           'title': '待整理作品',
+          'source_version': 1,
           'source_url': 'https://www.douyin.com/video/1234567890123456789',
+          'transcript': '先核对凭证再下结论。',
+          'metadata': jsonEncode({
+            'transcript_cues': [
+              {'start_ms': 0, 'end_ms': 4000, 'text': '先核对凭证再下结论。'},
+            ],
+          }),
         },
       ],
+      configureModels: true,
+      credentials: credentials,
     );
     await _openCreatorPanel(tester);
-    expect(find.text('未蒸馏'), findsOneWidget);
-    expect(find.widgetWithText(TextButton, '去蒸馏'), findsOneWidget);
+    expect(find.text('已暂停'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, '继续蒸馏'), findsOneWidget);
 
-    await tester.tap(find.widgetWithText(TextButton, '去蒸馏'));
+    await tester.tap(find.widgetWithText(TextButton, '继续蒸馏'));
     await tester.pumpAndSettle();
-    expect(find.text('待整理作品'), findsWidgets);
+    expect(credentials.requested, 1);
+    expect(find.text('蒸馏中'), findsOneWidget);
+    expect(find.text('查看进度'), findsOneWidget);
+
+    credentials.active.complete(null);
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
 
@@ -3632,6 +3669,217 @@ void main() {
     expect(find.text('已授权'), findsOneWidget);
     expect(find.text('重新授权'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('生成资产弹窗按类型命名、默认填充博主名称且尊重用户输入', (tester) async {
+    const creators = [
+      {'id': 'a', 'name': '预算博主', 'version': 1},
+      {'id': 'b', 'name': '项目博主', 'version': 2},
+    ];
+    await tester.pumpWidget(ProviderScope(
+      child: MaterialApp(
+        home: Scaffold(
+          body: CreatorAssetDialog(
+            key: const ValueKey('single-creator-asset-dialog'),
+            kind: CreatorAssetKind.ebook,
+            experts: const [
+              {'id': 'a', 'name': '猫趣横生', 'version': 1},
+            ],
+            scopedCreator: const {'id': 'a', 'name': '猫趣横生'},
+            store: _RoundtableStore(const [], null, const []),
+            canGenerate: true,
+            resolveModel: (_) => throw StateError('本测试不调用模型'),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('电子书名称 *'), findsOneWidget);
+    final singleField = find.descendant(
+      of: find.byKey(const ValueKey('roundtable-asset-title')),
+      matching: find.byType(TextField),
+    );
+    expect(
+      tester.widget<TextField>(singleField).controller?.text,
+      matches(RegExp(r'^猫趣横生_\d{8}_\d{4}$')),
+    );
+    await tester.enterText(singleField, '');
+    await tester.tap(find.widgetWithText(FilledButton, '生成'));
+    await tester.pumpAndSettle();
+    expect(find.text('请填写电子书名称并选择至少一位博主。'), findsOneWidget);
+
+    await tester.pumpWidget(ProviderScope(
+      child: MaterialApp(
+        home: Scaffold(
+          body: CreatorAssetDialog(
+            key: const ValueKey('multi-creator-asset-dialog'),
+            kind: CreatorAssetKind.skill,
+            experts: creators,
+            store: _RoundtableStore(const [], null, const []),
+            canGenerate: true,
+            resolveModel: (_) => throw StateError('本测试不调用模型'),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('技能名称 *'), findsOneWidget);
+    final multiField = find.descendant(
+      of: find.byKey(const ValueKey('roundtable-asset-title')),
+      matching: find.byType(TextField),
+    );
+    expect(
+      tester.widget<TextField>(multiField).controller?.text,
+      matches(RegExp(r'^预算博主、项目博主_\d{8}_\d{4}$')),
+    );
+    await tester.tap(find.widgetWithText(CheckboxListTile, '项目博主'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(multiField).controller?.text,
+      matches(RegExp(r'^预算博主_\d{8}_\d{4}$')),
+    );
+
+    await tester.enterText(multiField, '自定义技能手册');
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(CheckboxListTile, '项目博主'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(multiField).controller?.text,
+      '自定义技能手册',
+    );
+  });
+
+  test('视频播放器视图将控制栏置于底部并提供画中播放暂停覆盖按钮', () {
+    final html = File('assets/file_preview/viewer.html').readAsStringSync();
+    expect(html, contains('body.video-preview #tools'));
+    expect(html, contains('order: 2'));
+    expect(html, contains('.video-overlay-toggle'));
+    expect(html, contains('enhanceVideoStage'));
+  });
+
+  testWidgets('知识资产开始生成与生成按钮永不置灰，缺少前提时在工作日志中展示原因', (tester) async {
+    Future<void> openKnowledgeTab({
+      required LocalWorkspaceStore store,
+      bool configureModels = false,
+    }) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await open(
+        tester,
+        const Size(1200, 1000),
+        store: store,
+        configureModels: configureModels,
+      );
+      await tester.tap(find.text('知识资产'));
+      await tester.pumpAndSettle();
+    }
+
+    // 1. 暂无已蒸馏博主：点击「开始生成」直接打开弹窗，点击「生成」在工作日志记录原因
+    await openKnowledgeTab(
+      store: _RoundtableStore(const [], null, const []),
+      configureModels: false,
+    );
+    final generateBtn = find.byKey(const ValueKey('creator-generate-ebook'));
+    expect(generateBtn, findsOneWidget);
+    await tester.ensureVisible(generateBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(generateBtn);
+    await tester.pumpAndSettle();
+    expect(find.text('生成电子书'), findsOneWidget);
+    await tester.tap(find.text('生成'));
+    await tester.pumpAndSettle();
+    expect(find.text('生成失败'), findsOneWidget);
+    expect(
+      find.text('生成中断：当前还没有完成蒸馏的博主，请先完成博主蒸馏后再生成。'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+
+    // 2. 有已蒸馏博主但未配置模型：点击「开始生成」与「生成」后在工作日志记录原因
+    await openKnowledgeTab(
+      store: _PublishedRoundtableStore(const []),
+      configureModels: false,
+    );
+    await tester.ensureVisible(generateBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(generateBtn);
+    await tester.pumpAndSettle();
+    expect(find.text('生成电子书'), findsOneWidget);
+    await tester.tap(find.text('生成'));
+    await tester.pumpAndSettle();
+    expect(find.text('生成失败'), findsOneWidget);
+    expect(find.text('生成中断：请先在「配置」中启用可用模型。'), findsOneWidget);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('生成资产弹窗关闭调试提示词输入框，默认按单轮提示词直接生成', (tester) async {
+    final directory =
+        Directory.systemTemp.createTempSync('roundtable-custom-prompt-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final store = _NewAssetStore();
+    String? sentInstruction;
+    var modelCalls = 0;
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        creatorAssetDirectoryProvider.overrideWithValue(() async => directory),
+      ],
+      child: MaterialApp(
+        home: Scaffold(
+          body: CreatorAssetDialog(
+            kind: CreatorAssetKind.web,
+            experts: const [
+              {
+                'id': 'author-1',
+                'name': '预算博主',
+                'version': 1,
+                'content':
+                    '{"methods":[{"id":"m1","steps":[{"evidence_ids":["e1"]}]}]}',
+                'evidence':
+                    '[{"id":"e1","work_id":"w1","title":"预算实战","text":"先核对已有支出","url":"https://www.douyin.com/video/1234567890123456789","start_ms":10,"end_ms":200}]',
+              },
+            ],
+            store: store,
+            canGenerate: true,
+            resolveModel: (_) async => (
+              snapshot: const {'provider_id': 'deepseek', 'model_id': 'chat'},
+              complete: (instruction, _) async {
+                modelCalls++;
+                sentInstruction = instruction;
+                return jsonEncode({
+                  'sections': [
+                    for (final heading in CreatorAssetKind.web.sections)
+                      {
+                        'heading': heading,
+                        'text': '先核对已有支出',
+                        'evidence_ids': ['e1'],
+                      }
+                  ],
+                });
+              },
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(
+        find.byKey(const ValueKey('roundtable-asset-prompt')), findsNothing);
+    expect(find.text('恢复默认'), findsNothing);
+
+    await tester.tap(find.text('生成'));
+    for (var attempt = 0; attempt < 50 && sentInstruction == null; attempt++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(modelCalls, 1);
+    expect(sentInstruction, defaultCreatorAssetPrompt(CreatorAssetKind.web));
   });
 }
 

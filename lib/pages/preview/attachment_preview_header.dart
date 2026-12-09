@@ -15,6 +15,7 @@ class AttachmentPreviewHeader extends StatelessWidget {
     this.onExpand,
     this.onOpenExternal,
     this.expanded = false,
+    this.showIdentity = true,
     this.useStandardCloseButton = false,
     this.byteLength,
     this.trailingInset = 0,
@@ -23,7 +24,7 @@ class AttachmentPreviewHeader extends StatelessWidget {
   final AttachmentPreviewTarget target;
   final VoidCallback onReload, onDownload, onClose;
   final VoidCallback? onExpand, onOpenExternal;
-  final bool expanded, useStandardCloseButton;
+  final bool expanded, showIdentity, useStandardCloseButton;
   final int? byteLength;
   final double trailingInset;
 
@@ -65,9 +66,13 @@ class AttachmentPreviewHeader extends StatelessWidget {
         );
     return Container(
       key: const ValueKey('attachment-preview-header'),
-      constraints: const BoxConstraints(minHeight: 44),
+      constraints: BoxConstraints(minHeight: showIdentity ? 44 : 36),
       padding: EdgeInsets.only(
-          left: 12, right: 8 + trailingInset, top: 8, bottom: 7),
+        left: 12,
+        right: 8 + trailingInset,
+        top: showIdentity ? 8 : 4,
+        bottom: showIdentity ? 7 : 4,
+      ),
       decoration: BoxDecoration(
         border: Border(
             bottom:
@@ -79,36 +84,46 @@ class AttachmentPreviewHeader extends StatelessWidget {
             box.maxWidth >= 310 &&
             MediaQuery.textScalerOf(context).scale(14) <= 20;
         return Row(children: [
-          FileAttachmentIcon(
-              fileName: iconName,
-              customDimension: 24,
-              fallbackIconColor: colors.onSurfaceVariant),
-          const SizedBox(width: 8),
-          Expanded(
-              child: Row(children: [
-            Flexible(
-              child: Tooltip(
-                message: _size.isEmpty ? name : '$name · $_size',
-                child: Text(
-                  name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: colors.onSurface,
+          if (showIdentity) ...[
+            FileAttachmentIcon(
+                fileName: iconName,
+                customDimension: 24,
+                fallbackIconColor: colors.onSurfaceVariant),
+            const SizedBox(width: 8),
+            Expanded(
+                child: Row(children: [
+              Flexible(
+                child: Tooltip(
+                  message: _size.isEmpty ? name : '$name · $_size',
+                  child: Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: colors.onSurface,
+                    ),
                   ),
                 ),
               ),
-            ),
+              if (showSize) ...[
+                const SizedBox(width: 10),
+                Text(_size,
+                    style: TextStyle(
+                        fontSize: 11, color: colors.onSurfaceVariant)),
+              ],
+            ])),
+            const SizedBox(width: 8),
+          ] else ...[
+            const Spacer(),
             if (showSize) ...[
-              const SizedBox(width: 10),
               Text(_size,
                   style:
                       TextStyle(fontSize: 11, color: colors.onSurfaceVariant)),
+              const SizedBox(width: 8),
             ],
-          ])),
-          const SizedBox(width: 8),
+          ],
           if (compact)
             SizedBox.square(
                 dimension: 28,

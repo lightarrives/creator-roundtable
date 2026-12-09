@@ -115,7 +115,7 @@ Future<List<Map<String, Object>>> buildCreatorGraphTopics({
         .toSet()
         .toList();
     if (refs.isEmpty || refs.any((id) => !evidenceById.containsKey(id))) {
-      throw const CreatorWorkflowException('图谱方法缺少有效作品证据，请重试。');
+      throw const CreatorWorkflowException('图谱方法缺少有效作品内容，请重试。');
     }
     final resolved = refs.map((id) => evidenceById[id]!).toList();
     final fingerprint = _digest([method, resolved]);
@@ -258,11 +258,11 @@ Future<List<Map<String, Object>>> buildCreatorGraphTopics({
         break;
       }
       lastError =
-          const CreatorWorkflowException('部分方法的图谱归类缺少有效主题或作品证据，请重试。');
+          const CreatorWorkflowException('部分方法的图谱归类缺少有效主题或作品内容，请重试。');
     }
     if (batchTopics == null) {
       throw lastError ??
-          const CreatorWorkflowException('部分方法的图谱归类缺少有效主题或作品证据，请重试。');
+          const CreatorWorkflowException('部分方法的图谱归类缺少有效主题或作品内容，请重试。');
     }
     for (final topic in batchTopics) {
       catalog.putIfAbsent(topic.id, () => topic);

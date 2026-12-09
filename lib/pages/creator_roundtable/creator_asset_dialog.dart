@@ -11,6 +11,7 @@ import '../local_workspace/services/local_workspace_store.dart';
 import 'creator_roundtable_chat.dart';
 import 'services/creator_asset_workflow.dart';
 import 'services/creator_expert_workflow.dart';
+import 'services/creator_subtitles.dart';
 import 'creator_roundtable_controls.dart';
 import 'creator_roundtable_style.dart';
 
@@ -79,6 +80,10 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
   final _title = TextEditingController();
   final _logScroll = ScrollController();
   final List<_AssetLogEntry> _logs = [];
+  String _autoTitle = '';
+  late final String _titleTimestamp = _formatTitleTimestamp(DateTime.now());
+  bool _titleEdited = false;
+  bool _syncingAutoTitle = false;
   bool _failed = false;
   bool _logsExpanded = false;
   String? _failedJobId;
@@ -90,6 +95,12 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
   CancelToken? _busy;
   String? _error, _status;
   late Future<LocalRow?> _resumable;
+
+  static String _formatTitleTimestamp(DateTime now) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${now.year}${two(now.month)}${two(now.day)}_'
+        '${two(now.hour)}${two(now.minute)}';
+  }
 
   String _clockNow() {
     final now = DateTime.now();
@@ -142,23 +153,89 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
   @override
   void initState() {
     super.initState();
+    _title.addListener(_onTitleChanged);
+    _syncDefaultTitle();
     _resumable = _loadResumable();
+  }
+
+  void _onTitleChanged() {
+    if (_syncingAutoTitle) return;
+    _titleEdited = _title.text != _autoTitle;
+  }
+
+  String _defaultTitle() {
+    final scoped = widget.scopedCreator;
+    final List<String> names;
+    if (scoped != null) {
+      final rawName =
+          '${widget.experts.firstOrNull?['name'] ?? scoped['name'] ?? ''}'
+              .trim();
+      names = rawName.isEmpty ? const [] : [rawName];
+    } else {
+      names = [
+        for (final expert in widget.experts)
+          if (_selected.contains(expert['id']))
+            '${expert['name'] ?? ''}'.trim(),
+      ].where((name) => name.isNotEmpty).toList();
+    }
+    if (names.isEmpty) return '';
+    final formatted = switch (names.length) {
+      1 => names.first,
+      <= 3 => names.join('、'),
+      _ => '${names.take(2).join('、')}等${names.length}位博主',
+    }
+        .replaceAll(RegExp(r'\s+'), '');
+    final maxPrefixRunes = 80 - _titleTimestamp.length - 1;
+    final prefix = formatted.runes.length <= maxPrefixRunes
+        ? formatted
+        : String.fromCharCodes(formatted.runes.take(maxPrefixRunes));
+    return '${prefix}_$_titleTimestamp';
+  }
+
+  void _syncDefaultTitle() {
+    if (_titleEdited) return;
+    final next = _defaultTitle();
+    _autoTitle = next;
+    _syncingAutoTitle = true;
+    _title.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    _syncingAutoTitle = false;
   }
 
   @override
   void dispose() {
     _busy?.cancel();
     _logScroll.dispose();
+    _title.removeListener(_onTitleChanged);
     _title.dispose();
     super.dispose();
   }
 
   Future<void> _generate({LocalRow? retry}) async {
     if (_busy != null) return;
+    if (retry == null && widget.experts.isEmpty) {
+      final message = widget.scopedCreator != null
+          ? '当前博主尚未完成知识蒸馏，请先在「博主作品」完成蒸馏。'
+          : '当前还没有完成蒸馏的博主，请先完成博主蒸馏后再生成。';
+      setState(() {
+        _error = message;
+        _failed = true;
+        _logsExpanded = true;
+        _failedSections = const [];
+        _failureSuggestion = null;
+        _isReviewRejection = false;
+        _failedJobId = null;
+        _logs.clear();
+      });
+      _appendLog('生成中断：$message', isError: true);
+      return;
+    }
     final assetDirectory = ref.read(creatorAssetDirectoryProvider);
     final inputTitle = _title.text.trim();
     if (retry == null && (inputTitle.isEmpty || _selected.isEmpty)) {
-      setState(() => _error = '请填写资产名称并选择至少一位博主。');
+      setState(() => _error = '请填写${widget.kind.label}名称并选择至少一位博主。');
       return;
     }
     final token = CancelToken();
@@ -167,7 +244,9 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
         .toList();
     setState(() {
       _busy = token;
-      _status = retry?['stage'] == 'render' ? '正在恢复已复核内容…' : '正在准备生成任务…';
+      _status = retry?['stage'] == 'render'
+          ? '正在继续生成文件…'
+          : '正在准备生成${widget.kind.label}…';
       _error = null;
       _failed = false;
       _logsExpanded = false;
@@ -192,17 +271,17 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
         modelSnapshot = Map<String, Object>.from(
             jsonDecode(retry['model_snapshot'] as String) as Map);
         final id = retry['id'] as String;
-        _appendLog('恢复「${widget.kind.label} · $title」任务（阶段：${retry['stage']}）');
+        _appendLog('继续生成${widget.kind.label}「$title」…');
         await widget.store.resumeCreatorAssetJob(id, widget.kind.name);
         jobId = id;
         if (retry['stage'] == 'render') {
-          _appendLog('已跳过模型生成与复核，直接恢复已复核草稿', status: '正在恢复已复核内容…');
+          _appendLog('已恢复上次整理好的内容，准备导出文件…', status: '正在生成文件…');
           draft = restoreCreatorAssetDraft(
               widget.kind, retry['result_payload'] as String);
         } else {
           final resolver = widget.resolveOriginalModel;
           if (resolver == null) {
-            throw const CreatorWorkflowException('无法读取原任务模型配置。');
+            throw const CreatorWorkflowException('上次使用的模型配置已失效，请重新生成。');
           }
           final candidate = retry['stage'] == 'review'
               ? restoreCreatorAssetDraft(
@@ -212,32 +291,27 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
               ? await _loadFrozenExperts(versions)
               : <LocalRow>[];
           if (candidate == null) {
-            _appendLog('已读取 ${frozen.length} 位博主的冻结专家版本');
+            _appendLog('已读取 ${frozen.length} 位博主的知识内容');
           }
-          _appendLog('正在验证原任务模型 ${modelSnapshot['model_id']}…');
+          _appendLog('正在检查可用模型…');
           final model = await resolver(modelSnapshot, token);
           if (model.snapshot['provider_id'] != modelSnapshot['provider_id'] ||
               model.snapshot['model_id'] != modelSnapshot['model_id']) {
-            throw const CreatorWorkflowException('原任务的模型配置已变化。');
+            throw const CreatorWorkflowException('上次使用的模型已变更，请重新生成。');
           }
-          _appendLog('原任务模型校验通过', status: '正在生成并复核内容…');
+          _appendLog('模型已就绪，开始整理内容…', status: '正在撰写${widget.kind.label}内容…');
           draft = await _produceDraft(id, title, frozen, model,
               candidate: candidate);
         }
       } else {
         title = inputTitle;
-        final names = experts
-            .map((e) => '${e['name']}(v${e['version']})')
-            .join('、');
+        final names = experts.map((e) => '${e['name']}').join('、');
         _appendLog('开始生成${widget.kind.label}「$title」');
-        _appendLog('已选来源博主（${experts.length} 位）：$names');
-        _appendLog('正在解析当前可用文本模型…', status: '正在解析模型配置…');
+        _appendLog('来源博主（${experts.length} 位）：$names');
+        _appendLog('正在连接模型…', status: '正在准备生成${widget.kind.label}…');
         final model = await widget.resolveModel(token);
         modelSnapshot = model.snapshot;
-        _appendLog(
-          '已锁定模型：${modelSnapshot['model_id']}（${modelSnapshot['provider_id']}）',
-          status: '正在生成并复核内容…',
-        );
+        _appendLog('模型已就绪，开始整理内容…', status: '正在撰写${widget.kind.label}内容…');
         versions = [
           for (final expert in experts)
             {
@@ -248,23 +322,23 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
         ];
         jobId = await widget.store.beginCreatorAssetJob(
             widget.kind.name, title, modelSnapshot, versions);
-        _appendLog('已创建本地生成任务并冻结来源版本快照');
         draft = await _produceDraft(jobId, title, experts, model);
       }
       if (!mounted || token.isCancelled) {
         throw const CreatorWorkflowException('已取消生成。');
       }
       _appendLog(
-        '正在渲染 ${widget.kind.extension.toUpperCase()} 交付文件…',
+        '正在生成 ${widget.kind.extension.toUpperCase()} 文件…',
         status: '正在生成文件…',
       );
+      await _hydrateDraftSources(draft, versions);
       final bytes = await renderCreatorAsset(widget.kind, title, draft);
       if (!mounted || token.isCancelled) {
         throw const CreatorWorkflowException('已取消生成。');
       }
       verifyRenderedCreatorAsset(widget.kind, bytes);
       _appendLog(
-        '文件渲染与结构校验完成（${_formatBytes(bytes.length)}），正在写入本机存储…',
+        '${widget.kind.extension.toUpperCase()} 文件已生成（${_formatBytes(bytes.length)}），正在保存…',
       );
       final id = jobId;
       final name = '$id.${widget.kind.extension}';
@@ -287,7 +361,7 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
           model: modelSnapshot,
           sources: [...versions, ...draft.sources.values],
           jobId: jobId);
-      _appendLog('资产已保存到本机记录，生成完成', isSuccess: true);
+      _appendLog('${widget.kind.label}生成完成。', isSuccess: true);
       if (mounted) {
         Navigator.pop<LocalRow>(context, {
           'id': id,
@@ -312,16 +386,19 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
       if (jobId != null) await widget.store.failCreatorJob(jobId, message);
       final rejected = error is CreatorAssetReviewRejected ? error : null;
       if (mounted) {
+        final reviewRejection = rejected != null ||
+            message.contains('内容不足') ||
+            message.contains('证据不足') ||
+            message.contains('结构不完整') ||
+            message.contains('区块内容或引用');
         _appendLog('生成中断：$message', isError: true);
         setState(() {
           _error = message;
           _failed = true;
-          _logsExpanded = false;
+          _logsExpanded = !reviewRejection;
           _failedSections = rejected?.failedSections ?? const [];
           _failureSuggestion = rejected?.suggestion;
-          _isReviewRejection = rejected != null ||
-              message.contains('证据不足') ||
-              message.contains('区块内容或引用');
+          _isReviewRejection = reviewRejection;
           _failedJobId = jobId ?? retry?['id'] as String?;
         });
       }
@@ -336,15 +413,50 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
     }
   }
 
+  Future<void> _hydrateDraftSources(
+    CreatorAssetDraft draft,
+    List<Map<String, Object?>> versions,
+  ) async {
+    final needsTitle = draft.sources.values.any((source) =>
+        normalizeCreatorWorkTitle(source['title']).isEmpty &&
+        source['work_id'] is String);
+    if (!needsTitle) return;
+    final workTitles = <String, String>{};
+    for (final version in versions) {
+      if (version['expert_id'] case final String creatorId) {
+        workTitles.addAll(
+            creatorWorkTitleMap(await widget.store.creatorWorks(creatorId)));
+      }
+    }
+    if (workTitles.isEmpty) return;
+    for (final key in draft.sources.keys.toList()) {
+      draft.sources[key] =
+          hydrateEvidenceSourceTitle(draft.sources[key]!, workTitles);
+    }
+  }
+
   Future<List<LocalRow>> _loadFrozenExperts(List<LocalRow> versions) async {
-    if (versions.isEmpty) throw const CreatorWorkflowException('原任务没有可用的来源版本。');
+    if (versions.isEmpty) {
+      throw const CreatorWorkflowException('上次保存的博主内容已失效，请重新生成。');
+    }
     final frozen = <LocalRow>[];
     for (final version in versions) {
+      final creatorId = version['expert_id'] as String;
       final expert = await widget.store.publishedCreatorExpertVersion(
-          version['expert_id'] as String, version['version'] as int);
-      if (expert == null) throw const CreatorWorkflowException('无法读取原任务的专家版本。');
+          creatorId, version['version'] as int);
+      if (expert == null) {
+        throw const CreatorWorkflowException('上次保存的博主内容已失效，请重新生成。');
+      }
+      final rawEvidence = expert['evidence'] as String? ?? '[]';
+      final evidence = evidenceNeedsTitleHydration(rawEvidence)
+          ? hydrateEvidenceTitles(
+              rawEvidence,
+              creatorWorkTitleMap(await widget.store.creatorWorks(creatorId)),
+            )
+          : rawEvidence;
       frozen.add({
         ...expert,
+        'evidence': evidence,
         if (version['name'] case final String name) 'name': name
       });
     }
@@ -355,7 +467,7 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
       String jobId, String title, List<LocalRow> experts, RoundtableModel model,
       {CreatorAssetDraft? candidate}) async {
     if (candidate != null && mounted) {
-      _appendLog('准备复核上次保存的候选草稿…', status: '正在复核已保存的候选稿…');
+      _appendLog('已加载上次保存的内容…', status: '正在准备生成文件…');
     }
     final CreatorAssetDraft draft;
     var candidateSaveCount = 0;
@@ -368,22 +480,21 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
         candidate: candidate,
         onLog: (line) => _appendLog(
           line,
-          status: line.contains('自动修订')
-              ? '正在根据复核意见自动修订草稿…'
-              : line.contains('二次复核')
-                  ? '正在对修订稿进行二次复核…'
+          status: line.contains('自动优化')
+              ? '正在自动优化内容…'
+              : line.contains('再次核对')
+                  ? '正在再次核对内容…'
                   : null,
         ),
         onCandidate: (value) async {
           candidateSaveCount++;
           await widget.store.checkpointCreatorAssetCandidate(
               jobId, widget.kind.name, creatorAssetCheckpoint(value));
-          _appendLog(
-            candidateSaveCount > 1
-                ? '已更新修订稿检查点（${value.sections.length} 个区块）'
-                : '已写入候选稿检查点（${value.sections.length} 个区块）',
-            status: candidateSaveCount > 1 ? '正在对修订稿进行二次复核…' : '正在复核候选稿…',
-          );
+          if (mounted) {
+            setState(() {
+              _status = candidateSaveCount > 1 ? '正在再次核对内容…' : '正在核对内容…';
+            });
+          }
         },
       );
     } on CreatorAssetReviewRejected {
@@ -392,7 +503,7 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
     }
     await widget.store.checkpointCreatorAssetJob(
         jobId, widget.kind.name, creatorAssetCheckpoint(draft));
-    _appendLog('已写入复核通过检查点，进入文件渲染阶段', isSuccess: true);
+    _appendLog('内容核对通过，准备导出文件…', isSuccess: true);
     return draft;
   }
 
@@ -555,8 +666,6 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
       if (_isReviewRejection && _selected.length > 1)
         '当前勾选了 ${_selected.length} 位博主，如分属不同领域，建议点「修改参数」只保留同一主题的博主。',
       if (_isReviewRejection)
-        '将资产名称改得更贴近当前博主已同步作品的具体主题（避免过于宽泛的题目）。',
-      if (_isReviewRejection)
         '若该博主已同步作品偏少或偏短评，可先回「博主作品」同步更多含实操步骤/案例的作品并完成蒸馏。',
     ];
     return Column(
@@ -605,7 +714,7 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     const Text(
-                      '未通过区块：',
+                      '待完善部分：',
                       style: TextStyle(
                         fontSize: 12,
                         color: RoundtablePalette.secondary,
@@ -636,7 +745,7 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
               if (_isReviewRejection) ...[
                 const SizedBox(height: 8),
                 const Text(
-                  '为避免编造博主未说过的内容，成品中的核心步骤、数字与案例都必须能回溯到已同步的原文证据，未通过复核时不会发布。',
+                  '为避免编造博主未说过的内容，成品中的核心步骤、数字与案例都必须能回溯到已同步的作品原文，内容核对未通过时不会保存。',
                   style: TextStyle(
                     fontSize: 12,
                     color: RoundtablePalette.secondary,
@@ -819,17 +928,13 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
                       if (_failed)
                         FilledButton(
                           style: roundtableTextControlStyle,
-                          onPressed:
-                              failedCheckpoint != null || widget.canGenerate
-                                  ? () => _generate(retry: failedCheckpoint)
-                                  : null,
+                          onPressed: () => _generate(retry: failedCheckpoint),
                           child: const Text('重试'),
                         ),
                       if (!running && !_failed)
                         FilledButton(
                           style: roundtableTextControlStyle,
-                          onPressed:
-                              widget.canGenerate ? () => _generate() : null,
+                          onPressed: () => _generate(),
                           child: const Text('生成'),
                         ),
                       TextButton(
@@ -857,8 +962,8 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
           child: UiInputField(
             key: const ValueKey('roundtable-asset-title'),
             controller: _title,
-            label: '资产名称 *',
-            hintText: '输入资产名称',
+            label: '${widget.kind.label}名称 *',
+            hintText: '输入${widget.kind.label}名称',
             height: roundtableControlHeight,
             maxLength: 80,
           ),
@@ -928,9 +1033,9 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
                         ),
                       ),
                       if (expert?['version'] != null)
-                        Text(
-                          '仅使用该博主的知识图谱与作品证据 · 专家 v${expert!['version']}',
-                          style: const TextStyle(
+                        const Text(
+                          '仅使用该博主的知识图谱与作品内容',
+                          style: TextStyle(
                             fontSize: 12,
                             color: RoundtablePalette.secondary,
                           ),
@@ -959,6 +1064,7 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
                 : () => setState(() {
                       _selected.addAll(widget.experts
                           .map((expert) => expert['id'] as String));
+                      _syncDefaultTitle();
                     }),
             child: const Text('全选'),
           ),
@@ -999,13 +1105,14 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
                   ),
                   title:
                       Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text('专家 v${expert['version']}'),
+                  subtitle: const Text('已完成蒸馏'),
                   onChanged: (value) => setState(() {
                     if (value == true) {
                       _selected.add(id);
                     } else {
                       _selected.remove(id);
                     }
+                    _syncDefaultTitle();
                   }),
                 );
               },
@@ -1026,8 +1133,10 @@ class _CreatorAssetDialogState extends ConsumerState<CreatorAssetDialog> {
                   label: Text('${expert['name']}',
                       style: theme.textTheme.labelMedium,
                       overflow: TextOverflow.ellipsis),
-                  onDeleted: () =>
-                      setState(() => _selected.remove(expert['id'])),
+                  onDeleted: () => setState(() {
+                    _selected.remove(expert['id']);
+                    _syncDefaultTitle();
+                  }),
                   deleteIcon: const Icon(Icons.close, size: 14),
                   backgroundColor: scheme.surfaceContainerLow,
                   side: BorderSide.none,

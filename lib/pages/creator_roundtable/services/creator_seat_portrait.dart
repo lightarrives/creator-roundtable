@@ -13,14 +13,14 @@ import 'creator_remote_media.dart';
 const _maxPortraitBytes = 12 * 1024 * 1024;
 
 const _seatViews = [
-  'far center of the table; front view facing the camera',
-  'left side of the table; three-quarter front view facing inward to the right',
-  'right side of the table; three-quarter front view facing inward to the left',
-  'far-left of the table; three-quarter front view facing inward to the right',
-  'far-right of the table; three-quarter front view facing inward to the left',
-  'near-left side of the table; right-facing side profile',
-  'near-right side of the table; left-facing side profile',
-  'near center of the table; rear view facing away from the camera',
+  'back center-left of the table; straight front view facing the camera squarely',
+  'back center-right of the table; straight front view facing the camera squarely',
+  'back-left of the table; front view facing the camera squarely with a subtle relaxed posture',
+  'back-right of the table; front view facing the camera squarely with a subtle relaxed posture',
+  'upper-left side of the table; front view facing the camera with only a very slight natural turn toward center-right',
+  'upper-right side of the table; front view facing the camera with only a very slight natural turn toward center-left',
+  'left side of the table; front view facing the camera with only a very slight natural turn toward center-right',
+  'right side of the table; front view facing the camera with only a very slight natural turn toward center-left',
 ];
 
 String creatorProfileGender(Map<String, Object?> creator) {
@@ -57,7 +57,8 @@ String creatorPortraitPrompt(int slot, {String gender = ''}) {
       '$genderPhrase'
       'Use a camera above tabletop height, looking slightly down at the seated person. '
       'Seat position: ${_seatViews[slot]}. '
-      'Turn the shoulders, torso, and gaze toward the center of the table. '
+      'Keep the chair, shoulders, torso, and face oriented forward toward the viewer—'
+      'never rear view, never side profile, and never twisted sharply sideways. '
       'Rest hands naturally in the lap. Show the entire seated pose and chair, '
       'including knees and shoes; keep the head, arms and feet uncropped. '
       'Soft window lighting and realistic clothing folds. Show only the character '
@@ -71,7 +72,7 @@ String creatorPortraitKey(String creatorId, String avatar, int slot) {
       ? '${uri.origin}${uri.path}'
       : avatar;
   return sha256
-      .convert(utf8.encode(jsonEncode([2, creatorId, image, slot])))
+      .convert(utf8.encode(jsonEncode([3, creatorId, image, slot])))
       .toString();
 }
 

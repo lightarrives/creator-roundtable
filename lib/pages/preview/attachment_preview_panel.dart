@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'attachment_preview_loader.dart';
 import 'attachment_preview_target.dart';
 import 'chat_artifact_download.dart';
+import 'native_media_player_panel.dart';
 import 'preview_webview_environment.dart';
 
 class AttachmentPreviewPanel extends StatefulWidget {
@@ -21,6 +22,7 @@ class AttachmentPreviewPanel extends StatefulWidget {
       this.onOpenExternal,
       this.expanded = false,
       this.mobile = false,
+      this.showHeader = true,
       this.useStandardCloseButton = false,
       this.trailingInset,
       this.frameBuilder});
@@ -32,7 +34,7 @@ class AttachmentPreviewPanel extends StatefulWidget {
   final AttachmentPreviewTarget target;
   final VoidCallback onClose;
   final VoidCallback? onExpand, onOpenExternal;
-  final bool expanded, mobile, useStandardCloseButton;
+  final bool expanded, mobile, showHeader, useStandardCloseButton;
   final double? trailingInset;
   final Widget Function(Widget body, int? byteLength, bool saving,
       VoidCallback reload, VoidCallback save)? frameBuilder;
@@ -88,9 +90,18 @@ class _AttachmentPreviewPanelState extends State<AttachmentPreviewPanel> {
     super.dispose();
   }
 
+  String get _format => attachmentPreviewFormat(
+      widget.target.name, widget.target.url, widget.target.mime);
+
+  bool get _isNativeMedia => _format == 'video' || _format == 'audio';
+
   Future<void> _load() async {
     final generation = ++_generation;
     _loadDeadline?.cancel();
+    _loader?.dispose();
+    if (_isNativeMedia) {
+      return;
+    }
     _loadDeadline = Timer(const Duration(minutes: 2), () {
       if (!mounted || generation != _generation) return;
       _generation++;
@@ -100,7 +111,6 @@ class _AttachmentPreviewPanelState extends State<AttachmentPreviewPanel> {
         _rendering = false;
       });
     });
-    _loader?.dispose();
     final loader = AttachmentPreviewLoader();
     _loader = loader;
     setState(() {
@@ -111,8 +121,7 @@ class _AttachmentPreviewPanelState extends State<AttachmentPreviewPanel> {
       _rendering = true;
       _dispatched = false;
     });
-    final format = attachmentPreviewFormat(
-        widget.target.name, widget.target.url, widget.target.mime);
+    final format = _format;
     if (format == 'unsupported') {
       _loadDeadline?.cancel();
       setState(() {
@@ -193,10 +202,23 @@ class _AttachmentPreviewPanelState extends State<AttachmentPreviewPanel> {
 
   @override
   Widget build(BuildContext context) {
+    if (_isNativeMedia && widget.frameBuilder == null) {
+      return NativeMediaPlayerPanel(
+        target: widget.target,
+        audio: _format == 'audio',
+        onClose: widget.onClose,
+        onExpand: widget.onExpand,
+        onOpenExternal: widget.onOpenExternal,
+        expanded: widget.expanded,
+        showHeader: !widget.mobile && widget.showHeader,
+        useStandardCloseButton: widget.useStandardCloseButton,
+        trailingInset: widget.trailingInset,
+      );
+    }
     final scheme = Theme.of(context).colorScheme;
     final generation = _generation;
     final body = Column(children: [
-      if (!widget.mobile)
+      if (!widget.mobile && widget.showHeader)
         AttachmentPreviewHeader(
           target: widget.target,
           byteLength: _byteLength,
