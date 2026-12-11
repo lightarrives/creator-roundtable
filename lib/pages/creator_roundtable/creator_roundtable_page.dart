@@ -2038,9 +2038,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                         ),
                       ],
                     ),
-                    if (pending || ready)
-                      Text(pending ? '暂不可问' : '可问',
-                          style: const TextStyle(color: Colors.white70, fontSize: 10)),
+                    if (pending)
+                      const Text('暂不可问',
+                          style: TextStyle(color: Colors.white70, fontSize: 10)),
                   ],
                 ),
               ),
