@@ -8,6 +8,52 @@ import 'creator_remote_media.dart' show creatorArchivedMediaName;
 import 'creator_subtitles.dart';
 import 'creator_transcription_runtime.dart';
 
+/// Counts each video once even if the final pass retries a failed transcription.
+class CreatorTranscriptionProgress {
+  final _started = <String, int>{};
+  final _outcomes = <String, bool>{};
+  int _saved = 0;
+  int? _total;
+  int? _current;
+
+  int get saved => _saved;
+  int get failed => _outcomes.length - saved;
+  double? get fractionCompleted {
+    final total = _total;
+    return total == null || total == 0 ? null : _outcomes.length / total;
+  }
+
+  void plan(Iterable<String> pending) {
+    _total ??= {..._started.keys, ...pending}.length;
+  }
+
+  void start(String id) {
+    _current = _started.putIfAbsent(id, () => _started.length + 1);
+  }
+
+  void finish(String id, bool saved) {
+    if (_outcomes[id] == true) _saved--;
+    if (saved) _saved++;
+    _outcomes[id] = saved;
+    _current = null;
+  }
+
+  String? get message {
+    final total = _total;
+    if (total == null) {
+      if (_current case final current?) {
+        return '正在转写第 $current 个视频，已保存 $saved 份逐字稿';
+      }
+      return _outcomes.isEmpty ? null : '已保存 $saved 份逐字稿';
+    }
+    if (total == 0) return null;
+    final failures = failed == 0 ? '' : '，$failed 个失败';
+    final action = _current == null ? '转写' : '正在转写 ·';
+    final processed = _outcomes.length;
+    return '$action 已处理 $processed / $total 个视频，已保存 $saved 份逐字稿$failures';
+  }
+}
+
 class CreatorMediaTranscriber {
   CreatorMediaTranscriber({CreatorTranscriptionRuntime? runtime})
       : _runtime = runtime ?? CreatorTranscriptionRuntime();
@@ -31,18 +77,26 @@ class CreatorMediaTranscriber {
     return '正在转写第 $current/$total 个视频…';
   }
 
-  Future<({int saved, int failed, String? failureReason})>
-      transcribeArchivedWorks({
+  Future<List<String>> pendingWorkIds({
     required LocalWorkspaceStore store,
     required String creatorId,
     Set<String>? workIds,
     required Directory root,
-    List<Directory> fallbackRoots = const [],
-    required void Function(String) progress,
-  }) async {
-    var saved = 0;
-    var failed = 0;
-    String? failureReason;
+    required List<Directory> fallbackRoots,
+  }) async =>
+      [
+        for (final item in await _pendingMedia(
+            store, creatorId, workIds, root, fallbackRoots))
+          item.work['source_work_id'] as String,
+      ];
+
+  Future<List<({LocalRow work, String fileName, File media})>> _pendingMedia(
+    LocalWorkspaceStore store,
+    String creatorId,
+    Set<String>? workIds,
+    Directory root,
+    List<Directory> fallbackRoots,
+  ) async {
     Future<File?> findMedia(String fileName) async {
       final primary = File('${root.path}/media/$fileName');
       if (await primary.exists()) return primary;
@@ -68,11 +122,33 @@ class CreatorMediaTranscriber {
       pending.add((work: work, fileName: fileName, media: media));
     }
 
+    return pending;
+  }
+
+  Future<({int saved, int failed, String? failureReason})>
+      transcribeArchivedWorks({
+    required LocalWorkspaceStore store,
+    required String creatorId,
+    Set<String>? workIds,
+    required Directory root,
+    List<Directory> fallbackRoots = const [],
+    required void Function(String) progress,
+    void Function(String workId)? onWorkStarted,
+    void Function(String workId, bool saved)? onWorkFinished,
+  }) async {
+    var saved = 0;
+    var failed = 0;
+    String? failureReason;
+    final pending =
+        await _pendingMedia(store, creatorId, workIds, root, fallbackRoots);
     final total = pending.length;
     String? lastMessage;
     for (final (index, item) in pending.indexed) {
       if (_disposed) break;
       final work = item.work;
+      final sourceId = work['source_work_id'] as String;
+      onWorkStarted?.call(sourceId);
+      var succeeded = false;
       try {
         final result = await transcribe(
           media: item.media.path,
@@ -96,6 +172,7 @@ class CreatorMediaTranscriber {
           ],
         );
         saved++;
+        succeeded = true;
       } on CreatorWorkflowException catch (error) {
         if (!_disposed) {
           failed++;
@@ -105,6 +182,8 @@ class CreatorMediaTranscriber {
         if (!_disposed) failed++;
       } on StateError {
         if (!_disposed) failed++;
+      } finally {
+        if (succeeded || !_disposed) onWorkFinished?.call(sourceId, succeeded);
       }
     }
     return (saved: saved, failed: failed, failureReason: failureReason);

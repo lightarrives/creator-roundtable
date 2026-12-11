@@ -402,6 +402,52 @@ void main() {
     expect(result.single['problem'], '方法-e0');
   });
 
+  test('续蒸区分已复核空结果和失败批次', () async {
+    final evidence = [
+      for (final i in [1, 2])
+        <String, Object>{
+          'id': 'e$i',
+          'work_id': 'w$i',
+          'text': '原始证据 $i',
+        },
+    ];
+    var completed = <int>[];
+    await expectLater(
+        buildCreatorMethods(
+            evidence,
+            (_, input) async {
+              final id = ((input as List).single as Map)['id'];
+              return id == 'e1' ? '{"methods":[]}' : '格式无效';
+            },
+            requireComplete: true,
+            onCheckpointProgress: (_, __, ___, groups) async {
+              completed = groups;
+            }),
+        throwsA(isA<CreatorWorkflowException>()));
+    expect(completed, [0]);
+    final requested = <String>[];
+    final methods = await buildCreatorMethods(evidence, (_, input) async {
+      if (input is Map) return '{"supported":[0]}';
+      final id = ((input as List).single as Map)['id'] as String;
+      requested.add(id);
+      return jsonEncode({
+        'methods': [
+          {
+            'problem': '检查资料',
+            'steps': [
+              {
+                'action': '核对原始证据',
+                'evidence_ids': [id]
+              }
+            ]
+          },
+        ]
+      });
+    }, requireComplete: true, completedGroups: completed.toSet());
+    expect(requested, ['e2']);
+    expect(methods.single['problem'], '检查资料');
+  });
+
   test('模型网络层重试最多 3 次，不可重试或已取消时立即停止', () async {
     var attempts = 0;
     final delays = <Duration>[];

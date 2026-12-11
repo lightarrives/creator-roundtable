@@ -20,11 +20,13 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:creator_roundtable/config/client_assets.dart';
 import 'package:creator_roundtable/widgets/ui/ui_network_image.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/creator_asset_dialog.dart';
+import 'package:creator_roundtable/pages/creator_roundtable/creator_import_feedback.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/creator_roundtable_chat.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/creator_roundtable_page.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/creator_roundtable_style.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_asset_workflow.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_expert_workflow.dart';
+import 'package:creator_roundtable/pages/creator_roundtable/services/creator_remote_media.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_seat_portrait.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/douyin_creator_runtime.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/douyin_creator_service.dart';
@@ -89,6 +91,66 @@ class _RoundtableStore extends Fake implements LocalWorkspaceStore {
   @override
   Future<LocalRow?> lastResumableCreatorSyncJob(String creatorId) async => null;
 
+  final importJobs = <String, LocalRow>{};
+
+  @override
+  Future<LocalRow?> lastResumableCreatorImport(String creatorId) async {
+    final job = importJobs[creatorId];
+    return const {'paused', 'interrupted', 'failed'}.contains(job?['status'])
+        ? job
+        : null;
+  }
+
+  @override
+  Future<({String creatorId, String jobId})> beginCreatorImport(
+      Map<String, dynamic> author,
+      List<Map<String, dynamic>> works,
+      Map<String, Object?> checkpoint,
+      {required bool fullProfile,
+      String? adoptSyncJob}) async {
+    final saved = await importCreatorWorks(author, works);
+    final id = saved.creatorId;
+    importJobs[id] = {
+      'id': id,
+      'status': 'running',
+      'stage': checkpoint['next_cursor'] == null ? 'downloading' : 'saving',
+      'request_payload': jsonEncode({'full_profile': fullProfile}),
+      'result_payload': jsonEncode(checkpoint),
+    };
+    return (creatorId: id, jobId: id);
+  }
+
+  @override
+  Future<void> resumeCreatorImport(String jobId) async {
+    importJobs[jobId] = {
+      ...importJobs[jobId]!,
+      'status': 'running',
+      'error': null
+    };
+  }
+
+  @override
+  Future<void> saveCreatorImportPage(String jobId, Map<String, dynamic> author,
+      List<Map<String, dynamic>> works, Map<String, Object?> checkpoint) async {
+    await importCreatorWorks(author, works);
+    importJobs[jobId] = {
+      ...importJobs[jobId]!,
+      'stage': checkpoint['next_cursor'] == null ? 'downloading' : 'saving',
+      'result_payload': jsonEncode(checkpoint),
+    };
+  }
+
+  @override
+  Future<void> updateCreatorImport(String jobId,
+      {String? stage, String? status, String? error}) async {
+    importJobs[jobId] = {
+      ...importJobs[jobId]!,
+      if (stage != null) 'stage': stage,
+      if (status != null) 'status': status,
+      'error': error,
+    };
+  }
+
   @override
   Future<List<LocalRow>> creatorWorks(String creatorId) async =>
       works ??
@@ -148,7 +210,7 @@ class _RoundtableDraftStore extends _RoundtableStore {
 }
 
 class _RunningSyncStore extends _RoundtableStore {
-  _RunningSyncStore()
+  _RunningSyncStore([List<LocalRow>? works])
       : super(
             [
               {
@@ -158,7 +220,7 @@ class _RunningSyncStore extends _RoundtableStore {
                 'name': '后台同步博主',
               },
             ],
-            null,
+            works,
             []);
 
   int started = 0;
@@ -314,6 +376,47 @@ class _WaitingSyncAdapter extends DouyinCreatorService {
     if (!current.isCompleted) {
       current.completeError(const DouyinCreatorException('连接已关闭'));
     }
+  }
+}
+
+class _WaitingCaptionAdapter implements HttpClientAdapter {
+  final secondRequest = Completer<ResponseBody>();
+  bool requestedSecond = false;
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream,
+      Future<void>? cancelFuture) async {
+    if (options.uri.path == '/second') {
+      requestedSecond = true;
+      return secondRequest.future;
+    }
+    return ResponseBody.fromString(
+        'WEBVTT\n\n00:00:00.200 --> 00:00:01.500\n第一条新保存的逐字稿\n', 200);
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+class _TranscriptSyncStore extends _RunningSyncStore {
+  _TranscriptSyncStore() : super([
+    for (var i = 1; i <= 2; i++) {
+      'id': 'work-$i', 'source_work_id': '10000000000$i', 'source_version': 1,
+      'title': '视频 $i', 'transcript': '', 'metadata': '{}', 'channel': 'douyin',
+    },
+  ]);
+
+  @override
+  Future<List<LocalRow>> creatorWorks(String creatorId) async =>
+      List<LocalRow>.of(works!);
+
+  @override
+  Future<void> saveCreatorTranscript({required String workId, required int sourceVersion,
+      required String transcript, required List<Map<String, Object>> cues,
+      String source = 'local_subtitle', String? archivedMedia}) async {
+    final rows = works!;
+    final index = rows.indexWhere((row) => row['id'] == workId);
+    rows[index] = {...rows[index], 'transcript': transcript};
   }
 }
 
@@ -527,51 +630,33 @@ class _ImportStore extends _RoundtableStore {
 
 class _ProfileImportStore extends _ImportStore {
   _ProfileImportStore({this.pendingSyncJob});
-
   final LocalRow? pendingSyncJob;
   final checkpoints = <Map<String, Object?>>[];
-  String? syncJobId;
-  String? resumedFromId;
-  int? syncLatest;
-  String? completedSyncJob;
+  String? adoptedSyncJob;
 
   @override
   Future<LocalRow?> lastResumableCreatorSyncJob(String creatorId) async =>
       pendingSyncJob;
 
   @override
-  Future<String> beginCreatorSyncJob(
-    String creatorId, {
-    required int? latest,
-    required String? model,
-    String? resumeId,
-  }) async {
-    syncLatest = latest;
-    resumedFromId = resumeId;
-    syncJobId = resumeId ?? 'profile-sync-job';
-    return syncJobId!;
+  Future<({String creatorId, String jobId})> beginCreatorImport(
+      Map<String, dynamic> author,
+      List<Map<String, dynamic>> works,
+      Map<String, Object?> checkpoint,
+      {required bool fullProfile,
+      String? adoptSyncJob}) {
+    adoptedSyncJob = adoptSyncJob;
+    checkpoints.add(checkpoint);
+    return super.beginCreatorImport(author, works, checkpoint,
+        fullProfile: fullProfile, adoptSyncJob: adoptSyncJob);
   }
 
   @override
-  Future<void> checkpointCreatorSyncJob(
-      String id, Map<String, Object?> checkpoint) async {
-    checkpoints.add(Map<String, Object?>.from(checkpoint));
+  Future<void> saveCreatorImportPage(String jobId, Map<String, dynamic> author,
+      List<Map<String, dynamic>> works, Map<String, Object?> checkpoint) {
+    checkpoints.add(checkpoint);
+    return super.saveCreatorImportPage(jobId, author, works, checkpoint);
   }
-
-  @override
-  Future<({String creatorId, int added})> importCreatorWorks(
-    Map<String, dynamic> author,
-    List<Map<String, dynamic>> incoming, {
-    String channel = 'douyin',
-    String? syncJobId,
-  }) async {
-    if (syncJobId != null) completedSyncJob = syncJobId;
-    return super.importCreatorWorks(author, incoming,
-        channel: channel, syncJobId: syncJobId);
-  }
-
-  @override
-  Future<void> failCreatorJob(String id, String message) async {}
 }
 
 class _ProfileImportAdapter extends DouyinCreatorService {
@@ -631,6 +716,22 @@ class _PausedImportStore extends _ImportStore {
   Future<List<LocalRow>> creatorWorks(String creatorId) async {
     await worksReady.future;
     return super.creatorWorks(creatorId);
+  }
+}
+
+class _WaitingArchiveAdapter extends DouyinCreatorService {
+  final requested = Completer<String>();
+  final detail = Completer<Map<String, dynamic>>();
+
+  @override
+  Future<Map<String, dynamic>> readSyncedWork({
+    required String cookie,
+    required String authorId,
+    required String workId,
+    required void Function(String) onStatus,
+  }) {
+    requested.complete(workId);
+    return detail.future;
   }
 }
 
@@ -809,8 +910,10 @@ void main() {
       bool configureModels = false,
       CreatorSeatPortraitService? portraits,
       ModelServiceStore? credentials,
+      LocalModelClient? modelClient,
       String? douyinSession,
       DouyinCreatorService Function()? adapter,
+      CreatorRemoteMedia Function()? archiver,
       Duration Function(int)? pagePause,
       Duration Function()? mediaPause,
       LocalWorkspaceStore? store,
@@ -831,6 +934,8 @@ void main() {
         if (configureModels)
           modelCatalogProvider.overrideWith((_) async =>
               const ModelCatalog(providers: [], modelsByProviderId: {})),
+        if (modelClient != null)
+          creatorRoundtableModelClientProvider.overrideWithValue(modelClient),
         if (portraits != null)
           creatorSeatPortraitServiceProvider.overrideWithValue(portraits),
         if (credentials != null || portraits != null || configureModels)
@@ -840,6 +945,8 @@ void main() {
           creatorAssetDirectoryProvider.overrideWithValue(mediaDirectory),
         if (adapter != null)
           creatorDouyinAdapterProvider.overrideWithValue(adapter),
+        if (archiver != null)
+          creatorRemoteMediaProvider.overrideWithValue(archiver),
         creatorDouyinPagePauseProvider
             .overrideWithValue(pagePause ?? (_) => Duration.zero),
         creatorDouyinMediaPauseProvider
@@ -1249,6 +1356,7 @@ void main() {
         find.byKey(const ValueKey('roundtable-import-preview-dialog'));
     expect(find.text('4 条作品'), findsOneWidget);
     expect(find.text('第 3 条导入作品'), findsOneWidget);
+    expect(find.byTooltip('第 3 条导入作品'), findsNothing);
     expect(find.text('第 4 条导入作品'), findsNothing);
     expect(
       tester
@@ -1874,6 +1982,69 @@ void main() {
     mediaDirectory.completeError(StateError('fixture unavailable'));
     await tester.pumpAndSettle();
     expect(find.textContaining('媒体下载未完成，可再次同步。'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('历史同步日志的长标签按两个字显示', () {
+    for (final (tag, label) in [
+      ('转写恢复', '恢复'), ('蒸馏进度', '进度'),
+      ('转写组件', '组件'), ('防风控', '限速'), ('归档', '归档'),
+    ]) {
+      final entry = CreatorSyncLogEntry.fromJson({'tag': tag, 'text': '日志正文'});
+      expect(entry?.label, label);
+      expect(entry?.text, '日志正文');
+    }
+  });
+
+  testWidgets('一条字幕保存后立即更新当前作品，后续作品仍可继续归档', (tester) async {
+    final store = _TranscriptSyncStore();
+    await store.saveCreatorActivityLogs('a', [
+      const CreatorSyncLogEntry(
+        time: '11:39:23', tag: '归档', text: '本轮新增归档 2 个视频',
+      ).toJson(),
+    ]);
+    final adapter = _WaitingSyncAdapter();
+    final captions = _WaitingCaptionAdapter();
+    await open(tester, const Size(1200, 750), store: store,
+        douyinSession: 'fixture', adapter: () => adapter,
+        archiver: () => CreatorRemoteMedia(adapter: captions));
+    await _openCreatorPanel(tester);
+    await tester.tap(find.text('后台同步博主'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无逐字稿'), findsOneWidget);
+    await tester.tap(find.text('立即同步'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开始同步'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('后台继续'));
+    await tester.pumpAndSettle();
+    adapter.request.complete({
+      'author': {'id': 'author'},
+      'posts': [
+        {'id': '100000000001', 'published_at': 2,
+          'subtitle_url': 'https://sf1.douyinstatic.com/first'},
+        {'id': '100000000002', 'published_at': 1,
+          'subtitle_url': 'https://sf1.douyinstatic.com/second'},
+      ],
+      'next_cursor': null,
+    });
+    await tester.pumpAndSettle();
+    expect(captions.requestedSecond, isTrue);
+    expect(captions.secondRequest.isCompleted, isFalse);
+    expect(find.text('第一条新保存的逐字稿'), findsOneWidget);
+    final progress = tester.widget<CreatorSyncStatusBar>(
+        find.byType(CreatorSyncStatusBar));
+    expect(progress.statusLabel, '下载归档 1 / 2 条');
+    expect(progress.subtitle, '逐字稿提取 1 / 2 条');
+    expect(progress.progress, 0.5);
+    expect(progress.logs.map((entry) => entry.text),
+        isNot(anyElement(startsWith('本轮新增'))));
+    expect(progress.logs.where((entry) => entry.state == CreatorSyncLogState.active),
+        [progress.logs.last]);
+    expect(progress.logs.last.text, '下载归档 1 / 2 条 · 逐字稿提取 1 / 2 条');
+    expect(find.text('…'), findsOneWidget);
+    captions.secondRequest.complete(ResponseBody.fromString('', 404));
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
 
@@ -3223,13 +3394,297 @@ void main() {
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();
     expect(adapter.fetchedCursors, [20]);
-    expect(store.syncLatest, isNull);
-    expect(store.completedSyncJob, 'profile-sync-job');
+    expect(store.importJobs['a']?['status'], 'complete');
     expect(store.checkpoints.first['persisted'], isTrue);
     expect(store.checkpoints.first['next_cursor'], 20);
     expect(store.checkpoints.last['next_cursor'], isNull);
     expect(store.works!.map((w) => w['id']), ['100000000001', '100000000002']);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('添加博主在分页等待期间暂停，返回列表后从原页继续', (tester) async {
+    final store = _ProfileImportStore();
+    final adapter = _ProfileImportAdapter();
+    await open(tester, const Size(1200, 850),
+        store: store,
+        configureModels: true,
+        adapter: () => adapter,
+        douyinSession: 'fixture',
+        pagePause: (_) => const Duration(seconds: 4));
+    await _openCreatorPanel(tester);
+    await tester.tap(find.text('+ 添加博主'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('roundtable-add-link')),
+        'https://v.douyin.com/VJEKll0I_Co/');
+    await tester.tap(find.text('读取作品'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开始蒸馏'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.widgetWithText(TextButton, '暂停'));
+    await tester.pumpAndSettle();
+    expect(find.text('已暂停 · 同步作品'), findsWidgets);
+    expect(find.text('已暂停 · 同步作品 1 / 25 条，已保存 1 页。'),
+        findsOneWidget);
+    expect(store.importJobs['a']?['status'], 'paused');
+    expect(adapter.fetchedCursors, isEmpty);
+    await tester.tap(find.widgetWithText(FilledButton, '继续同步'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.byType(CreatorImportFeedback), findsNothing);
+    expect(find.byType(CreatorSyncStatusBar), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(adapter.fetchedCursors, [20]);
+    expect(store.works!.map((work) => work['id']),
+        ['100000000001', '100000000002']);
+    expect(store.importJobs['a']?['status'], 'complete');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('恢复归档时先记录剩余作品数，首条进度使用同一分母', (tester) async {
+    final root = Directory.systemTemp.createTempSync('roundtable-archive-count-');
+    addTearDown(() => root.deleteSync(recursive: true));
+    const archivedFile = '12345678-1234-1234-1234-123456789abc.mp4';
+    const archivedImage = '12345678-1234-1234-1234-123456789abc.jpg';
+    const imageSource = 'https://p3.douyinpic.com/fixture.jpg';
+    File('${root.path}/media/$archivedFile')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync([0]);
+    File('${root.path}/images/$archivedImage')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync([0]);
+    final store = _ImportStore();
+    store.creators.add({
+      'id': 'a', 'name': '归档恢复样本', 'channel': 'douyin',
+      'source_account_id': 'archive-author', 'work_count': 4,
+    });
+    for (final i in [1, 2, 3]) {
+      store.works!.add({
+        'id': 'work-$i', 'source_work_id': '10000000000$i',
+        'title': '视频 $i',
+        'metadata': jsonEncode({if (i == 1) 'local_media_file': archivedFile}),
+        if (i == 1) 'transcript': '已有逐字稿',
+      });
+    }
+    store.works!.add({
+      'id': 'work-4', 'source_work_id': '100000000004', 'title': '已归档图文',
+      'metadata': jsonEncode({
+        'images': [imageSource],
+        'local_images': {'0': {'source': imageSource, 'file': archivedImage}},
+      }),
+    });
+    store.importJobs['a'] = {
+      'id': 'a', 'status': 'paused', 'stage': 'downloading',
+      'result_payload': jsonEncode({
+        'author_id': 'archive-author', 'cursors': [0], 'persisted': true,
+        'works': {for (final i in [1, 2, 3, 4]) '10000000000$i': i},
+      }),
+    };
+    final adapter = _WaitingArchiveAdapter();
+    await open(tester, const Size(1200, 850), store: store,
+        mediaDirectory: () async => root, adapter: () => adapter,
+        douyinSession: 'fixture');
+    await _openCreatorPanel(tester);
+    await tester.tap(find.widgetWithText(TextButton, '继续处理'));
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 20 && !adapter.requested.isCompleted; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    final bar = tester.widget<CreatorSyncStatusBar>(
+        find.byType(CreatorSyncStatusBar));
+    expect(bar.statusLabel, startsWith('下载归档 2 / 4 条'));
+    expect(bar.subtitle, '逐字稿提取 1 / 3 条');
+    expect(bar.progress, 0.5);
+    expect(adapter.requested.isCompleted, isTrue);
+    expect(await adapter.requested.future, '100000000002');
+    final restored = bar.logs[bar.logs.length - 2];
+    expect(restored.text, '下载归档 2 / 4 条，剩余 2 条。');
+    expect(restored.label, '恢复');
+    expect(bar.logs.last.state, CreatorSyncLogState.active);
+    expect(bar.logs.last.text, '${bar.statusLabel} · ${bar.subtitle}');
+    expect(find.text('…'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('roundtable-sync-action')));
+    await tester.pumpAndSettle();
+    final stopped = tester.widget<CreatorSyncStatusBar>(
+        find.byType(CreatorSyncStatusBar));
+    expect(stopped.status, CreatorSyncVisualStatus.paused);
+    expect(stopped.logs.last.label, '暂停');
+    expect(stopped.logs.last.state, CreatorSyncLogState.warning);
+    expect(stopped.logs.last.text, '已暂停 · 下载归档 2 / 4 条 · 逐字稿提取 1 / 3 条。');
+    expect(stopped.logs.any((entry) => entry.state == CreatorSyncLogState.active),
+        isFalse);
+    expect(find.text('…'), findsNothing);
+    adapter.detail.completeError(const DouyinCreatorException('测试结束'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('暂停的蒸馏任务在详情状态标签和提示区都使用黄色', (tester) async {
+    final store = _DistillableImportStore();
+    store.creators.add({
+      'id': 'a', 'name': '暂停配色样本', 'channel': 'douyin',
+      'source_account_id': 'paused-author', 'work_count': 1,
+    });
+    store.works!.add({'id': 'work', 'title': '测试作品', 'metadata': '{}'});
+    store.importJobs['a'] = {'status': 'paused', 'stage': 'analyzing'};
+    store._job = {
+      'status': 'paused', 'source_snapshot': '[]', 'request_payload': '{}',
+      'error': '已暂停，可继续蒸馏。',
+    };
+    await open(tester, const Size(1200, 850), store: store);
+    await _openCreatorPanel(tester);
+    await tester.tap(find.text('暂停配色样本'));
+    await tester.pumpAndSettle();
+    final bar = tester.widget<CreatorSyncStatusBar>(find.byType(CreatorSyncStatusBar));
+    expect(bar.status, CreatorSyncVisualStatus.paused);
+    for (final label in ['已暂停 · 蒸馏专家', '已暂停']) {
+      expect(tester.widget<Text>(find.text(label)).style?.color,
+          RoundtablePalette.warningInk);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('重开后更换默认模型，继续蒸馏只处理未保存批次并记录模型', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'creator_roundtable.default_models.v1': jsonEncode({
+        'distillModel': jsonEncode(['test', 'gpt-test-b']),
+      }),
+    });
+    final store = _DistillableImportStore();
+    store.creators.add({
+      'id': 'a',
+      'name': '待续跑博主',
+      'channel': 'douyin',
+      'source_account_id': 'author-resume',
+      'work_count': 2
+    });
+    final evidence = [
+      for (final i in [1, 2])
+        <String, Object>{
+          'id': 'e$i',
+          'work_id': 'w$i',
+          'text': '先核对原始收据，再确认已付费用。',
+        },
+    ];
+    store.importJobs['a'] = {
+      'id': 'a',
+      'status': 'interrupted',
+      'stage': 'analyzing',
+      'request_payload': '{"full_profile":true}',
+      'result_payload':
+          '{"author_id":"author-resume","cursors":[0],"works":{}}',
+    };
+    store._job = {
+      'id': 'stored-expert',
+      'status': 'interrupted',
+      'request_payload': '{"creator_ids":["a"]}',
+      'model_snapshot':
+          '{"provider_id":"test","model_id":"gpt-test-a","model_name":"文本模型 A"}',
+      'source_snapshot': jsonEncode(evidence),
+      'result_payload': jsonEncode({
+        'evidence_offset': 1,
+        'batch': 1,
+        'completed_groups': [0],
+        'accepted_methods': [
+          {
+            'id': 'previous',
+            'problem': '原有方法',
+            'applies_when': '条件',
+            'limits': '边界',
+            'steps': [
+              {
+                'action': '核对原始收据',
+                'evidence_ids': ['e1']
+              }
+            ]
+          },
+        ],
+      }),
+    };
+    final client = _FakeDistillModelClient();
+    await open(tester, const Size(1200, 850),
+        store: store,
+        configureModels: true,
+        modelClient: client,
+        douyinSession: 'fixture');
+    await _openCreatorPanel(tester);
+    expect(find.text('已中断 · 蒸馏专家'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, '继续蒸馏'));
+    await tester.pumpAndSettle();
+    expect(find.byType(CreatorImportFeedback), findsNothing);
+    expect(find.text('收起日志'), findsOneWidget);
+    final bar = tester.widget<CreatorSyncStatusBar>(find.byType(CreatorSyncStatusBar));
+    final messages = bar.logs.map((entry) => entry.text).join(' ');
+    expect(messages, contains('蒸馏已完成 1 / 2 批，剩余 1 批。'));
+    expect(messages, contains('默认模型已从 文本模型 A 改为 文本模型 B'));
+    expect(messages, contains('蒸馏已完成 2 / 2 批。'));
+    expect(messages, contains('蒸馏已完成，可在会话中选择该博主提问。'));
+    expect(client.extractions, [('gpt-test-b', 'e2')]);
+    final payload = jsonDecode(store._job!['result_payload'] as String) as Map;
+    expect(payload['batch_models']['0']['model_id'], 'gpt-test-a');
+    expect(payload['batch_models']['1']['model_id'], 'gpt-test-b');
+    expect(store._job?['id'], 'stored-expert');
+    expect(store.importJobs['a']?['status'], 'complete');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('图谱生成时暂停只记录一条已保存批次摘要', (tester) async {
+    final store = _DistillableImportStore();
+    store.creators.add({
+      'id': 'a', 'name': '图谱暂停博主', 'channel': 'douyin',
+      'source_account_id': 'graph-author',
+    });
+    store.importJobs['a'] = {
+      'id': 'a', 'status': 'paused', 'stage': 'analyzing',
+      'result_payload': jsonEncode({
+        'author_id': 'graph-author', 'cursors': [0], 'works': {},
+      }),
+    };
+    store._job = {
+      'id': 'expert-job', 'status': 'paused',
+      'request_payload': '{"creator_ids":["a"]}',
+      'model_snapshot': '{"provider_id":"test","model_id":"gpt-test-a"}',
+      'source_snapshot': jsonEncode([
+        {'id': 'e1', 'work_id': 'w1', 'text': '先核对原始收据，再确认已付费用。'},
+      ]),
+      'result_payload': jsonEncode({
+        'completed_groups': [0],
+        'accepted_methods': [
+          {
+            'id': 'method', 'problem': '费用核对',
+            'steps': [{'action': '核对收据', 'evidence_ids': ['e1']}],
+          },
+        ],
+      }),
+    };
+    final topicResponse = Completer<String>();
+    await open(tester, const Size(1200, 850),
+        store: store, configureModels: true, douyinSession: 'fixture',
+        modelClient: _FakeDistillModelClient(topicResponse: topicResponse.future));
+    await _openCreatorPanel(tester);
+    await tester.tap(find.widgetWithText(TextButton, '继续蒸馏'));
+    await tester.pumpAndSettle();
+    CreatorSyncStatusBar bar() => tester.widget(find.byType(CreatorSyncStatusBar));
+    expect(bar().statusLabel, '知识图谱 · 主题归类 0 / 1 批');
+
+    await tester.tap(find.byKey(const ValueKey('roundtable-sync-action')));
+    await tester.pump();
+    expect(bar().logs.last.text, '正在保存断点…');
+    expect(bar().logs.last.state, CreatorSyncLogState.active);
+    topicResponse.complete('{"memberships":[]}');
+    await tester.pumpAndSettle();
+
+    expect(store._job?['status'], 'paused');
+    expect(store.importJobs['a']?['status'], 'paused');
+    final pauses = bar().logs.where((entry) => entry.label == '暂停');
+    expect(pauses.single.text, '已暂停 · 知识图谱 · 主题归类 0 / 1 批。');
+    expect(pauses.single.state, CreatorSyncLogState.warning);
+    expect(bar().logsOpen, isTrue);
   });
 
   testWidgets('再次添加已上桌博主的主页分享时提示已在圆桌中并自动接续已有断点', (tester) async {
@@ -3284,8 +3739,8 @@ void main() {
     await tester.tap(find.text('开始蒸馏'));
     await tester.pumpAndSettle();
 
-    expect(store.resumedFromId, 'old-sync-job');
-    expect(store.completedSyncJob, 'old-sync-job');
+    expect(store.adoptedSyncJob, 'old-sync-job');
+    expect(store.importJobs['a']?['status'], 'complete');
     expect(adapter.fetchedCursors, [60]);
     expect(store.creators.length, 1);
     expect(tester.takeException(), isNull);
@@ -3560,8 +4015,11 @@ void main() {
     await tester.tap(find.widgetWithText(TextButton, '继续蒸馏'));
     await tester.pumpAndSettle();
     expect(credentials.requested, 1);
-    expect(find.text('蒸馏中'), findsOneWidget);
-    expect(find.text('查看进度'), findsOneWidget);
+    expect(find.byType(CreatorImportFeedback), findsNothing);
+    final progress = tester.widget<CreatorSyncStatusBar>(find.byType(CreatorSyncStatusBar));
+    expect(progress.statusLabel, '正在准备作品…');
+    expect(progress.logsOpen, isTrue);
+    expect(progress.actionLabel, '暂停');
 
     credentials.active.complete(null);
     await tester.pumpAndSettle();
@@ -3635,8 +4093,11 @@ void main() {
     await tester.tap(find.widgetWithText(TextButton, '继续蒸馏'));
     await tester.pumpAndSettle();
     expect(credentials.requested, 1);
-    expect(find.text('蒸馏中'), findsOneWidget);
-    expect(find.text('查看进度'), findsOneWidget);
+    expect(find.byType(CreatorImportFeedback), findsNothing);
+    final progress = tester.widget<CreatorSyncStatusBar>(find.byType(CreatorSyncStatusBar));
+    expect(progress.statusLabel, '正在准备作品…');
+    expect(progress.logsOpen, isTrue);
+    expect(progress.actionLabel, '暂停');
 
     credentials.active.complete(null);
     await tester.pumpAndSettle();
@@ -4030,6 +4491,11 @@ void main() {
 }
 
 class _FakeDistillModelClient extends Fake implements LocalModelClient {
+  _FakeDistillModelClient({this.topicResponse});
+
+  final Future<String>? topicResponse;
+  final extractions = <(String, String)>[];
+
   @override
   Future<String> complete({
     required AiProviderConfig provider,
@@ -4045,14 +4511,18 @@ class _FakeDistillModelClient extends Fake implements LocalModelClient {
         RegExp(r'"id"\s*:\s*"([^"]+)"').firstMatch(userContent)?.group(1) ??
             'c1';
     if (system.contains('supported')) {
-      return jsonEncode({'supported': [0]});
+      return jsonEncode({
+        'supported': [0]
+      });
     }
     if (system.contains('主题') || system.contains('topic')) {
+      if (topicResponse case final response?) return response;
       return jsonEncode({'topics': []});
     }
     if (system.contains('前置') || system.contains('precedence')) {
       return jsonEncode({'edges': []});
     }
+    if (system.startsWith('你从逐字稿')) extractions.add((model, evidenceId));
     return jsonEncode({
       'methods': [
         {
@@ -4075,6 +4545,12 @@ class _DistillableImportStore extends _ImportStore {
 
   @override
   Future<void> failCreatorJob(String id, String error) async {}
+
+  @override
+  Future<void> pauseCreatorExpertJob(String id, {bool interrupted = false}) async {
+    expect(id, _job!['id']);
+    _job = {..._job!, 'status': interrupted ? 'interrupted' : 'paused'};
+  }
 
   @override
   Future<LocalRow?> latestCreatorExpert(String creatorId) async => _expert;
@@ -4111,15 +4587,44 @@ class _DistillableImportStore extends _ImportStore {
   }
 
   @override
+  Future<void> resumeCreatorExpertWithModel(
+      String id,
+      Map<String, Object> model,
+      Map<String, Map<String, Object?>> batchModels) async {
+    expect(id, _job!['id']);
+    _job = {..._job!, 'status': 'running', 'model_snapshot': jsonEncode(model)};
+  }
+
+  @override
   Future<void> checkpointCreatorExpertJob(
     String jobId,
     int evidenceOffset,
     int batch,
     List<Map<String, Object>> acceptedMethods, {
     List<int>? completedGroups,
-    int? reconciledBaseVersion,
-    List<Map<String, Object>>? reconciledMethods,
-  }) async {}
+    Map<String, Map<String, Object?>>? batchModels,
+  }) async {
+    _job = {
+      ..._job!,
+      'result_payload': jsonEncode({
+        'evidence_offset': evidenceOffset,
+        'batch': batch,
+        'accepted_methods': acceptedMethods,
+        'completed_groups': completedGroups,
+        'batch_models': batchModels,
+      })
+    };
+  }
+
+  @override
+  Future<void> checkpointCreatorGraphBatch(String id, {required bool topics,
+      required String key, required List<Map<String, Object>> result}) async {
+    final saved = jsonDecode(_job!['result_payload'] as String) as Map<String, dynamic>;
+    final field = topics ? 'graph_topic_batches' : 'graph_precedence_batches';
+    final batches = (saved[field] as Map?) ?? {};
+    saved[field] = {...batches, key: result};
+    _job = {..._job!, 'result_payload': jsonEncode(saved)};
+  }
 
   @override
   Future<int> publishCreatorExpert({

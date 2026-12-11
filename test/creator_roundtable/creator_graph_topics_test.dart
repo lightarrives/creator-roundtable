@@ -3,8 +3,96 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_expert_workflow.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_graph_topics.dart';
+import 'package:creator_roundtable/pages/creator_roundtable/services/creator_graph_checkpoint.dart';
 
 void main() {
+  test('主题归类续跑重用相同输入的已保存批次，主题库变化后重新归类', () async {
+    final methods = [
+      for (var i = 0; i < 13; i++)
+        <String, Object>{
+          'id': 'm$i',
+          'problem': '测试方法 $i',
+          'steps': [
+            {
+              'action': '核对证据',
+              'evidence_ids': ['e$i']
+            }
+          ],
+        },
+    ];
+    final evidence = [
+      for (var i = 0; i < 13; i++)
+        <String, Object>{'id': 'e$i', 'text': '原文 $i'},
+    ];
+    final stored = <String, List<Map<String, Object>>>{};
+    final requests = <List<String>>[];
+    (int, int)? restored;
+    final progress = <(int, int)>[];
+    Future<List<Map<String, Object>>> run(
+            {bool interrupt = false,
+            List<Map<String, Object?>> published = const []}) =>
+        buildCreatorGraphTopics(
+          methods: methods,
+          evidence: evidence,
+          previous: null,
+          published: published,
+          checkpoint: CreatorGraphCheckpoint(jsonDecode(jsonEncode(stored)),
+              save: (key, result) async => stored[key] = result),
+          onResume: (saved, total) => restored = (saved, total),
+          onBatchSaved: (saved, total) => progress.add((saved, total)),
+          complete: (_, input) async {
+            final payload = input as Map;
+            final items = (payload['methods'] as List).cast<Map>();
+            final ids = [
+              for (final item in items) item['method']['id'] as String
+            ];
+            requests.add(ids);
+            if (interrupt && ids.singleOrNull == 'm12') throw StateError('暂停');
+            final catalog = (payload['existing_topics'] as List).cast<Map>();
+            return jsonEncode({
+              'memberships': [
+                for (final item in items)
+                  {
+                    'method_id': item['method']['id'],
+                    'topic_id': catalog.firstOrNull?['id'],
+                    'title': '测试主题',
+                    'meaning': '核对工作资料',
+                    'evidence_ids': [item['evidence'].first['id']],
+                  },
+              ]
+            });
+          },
+        );
+    await expectLater(run(interrupt: true), throwsStateError);
+    expect(stored.length, 1);
+    expect(progress, [(1, 2)]);
+    progress.clear();
+    requests.clear();
+    final resumed = await run();
+    expect(restored, (1, 2));
+    expect(progress, [(2, 2)]);
+    expect(requests, [
+      ['m12']
+    ]);
+    expect(resumed, hasLength(13));
+    requests.clear();
+    final other = {
+      ...resumed.first,
+      'id': 'existing',
+      'title': '已发布主题',
+      'method_id': 'other'
+    };
+    await run(published: [
+      {
+        'content': jsonEncode({
+          'graph_topics': [other]
+        })
+      }
+    ]);
+    expect(restored, (0, 2));
+    expect(requests, hasLength(2));
+  });
+
   test('复用跨作者主题，拒绝他人引用，保留未变更方法且刷新变化证据', () async {
     Future<List<Map<String, Object>>> build(
       String method,

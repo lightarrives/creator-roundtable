@@ -10,6 +10,87 @@ import 'package:creator_roundtable/pages/local_workspace/services/local_workspac
 void main() {
   setUpAll(sqfliteFfiInit);
 
+  test('图谱批次和蒸馏断点在同一条任务里持久化', () async {
+    final dir = await Directory.systemTemp.createTemp('roundtable-graph-resume-');
+    addTearDown(() => dir.delete(recursive: true));
+    Future<LocalWorkspaceStore> open() => LocalWorkspaceStore.open(
+        factory: databaseFactoryFfi, path: '${dir.path}/workspace.db');
+    var store = await open();
+    addTearDown(() => store.db.close());
+    final id = await store.beginCreatorExpertJob('creator', {'model_id': 'model'}, []);
+    await store.checkpointCreatorExpertJob(id, 4, 2, []);
+    await store.checkpointCreatorGraphBatch(id, topics: true, key: 'topic',
+        result: [{'method_id': 'm1'}]);
+    await store.checkpointCreatorGraphBatch(id, topics: false, key: 'empty', result: []);
+    await store.pauseCreatorExpertJob(id);
+    await store.db.close();
+    store = await open();
+    await store.resumeCreatorExpertJob(id);
+    await store.checkpointCreatorExpertJob(id, 4, 2, []);
+    final job = (await store.lastCreatorExpertJob('creator'))!;
+    final saved = jsonDecode(job['result_payload'] as String) as Map;
+    expect(saved['batch'], 2);
+    expect(saved['graph_topic_batches'], {'topic': [{'method_id': 'm1'}]});
+    expect(saved['graph_precedence_batches'], {'empty': []});
+  });
+
+  test('添加任务重开后保留分页和阶段，暂停后仍用原任务继续', () async {
+    final dir = await Directory.systemTemp.createTemp('roundtable-import-');
+    addTearDown(() => dir.delete(recursive: true));
+    Future<LocalWorkspaceStore> open() => LocalWorkspaceStore.open(
+        factory: databaseFactoryFfi, path: '${dir.path}/workspace.db');
+    var store = await open();
+    addTearDown(() => store.db.close());
+    const author = {'id': 'author', 'name': '测试博主'};
+    const first = {'id': '1234567890123456789', 'title': '已保存作品'};
+    const second = {'id': '1234567890123456790', 'title': '下一页作品'};
+    final firstCheckpoint = {
+      'author_id': 'author',
+      'next_cursor': 20,
+      'cursors': [0],
+      'persisted': true,
+      'works': {first['id']!: 20},
+    };
+    final (:creatorId, :jobId) = await store.beginCreatorImport(
+      author,
+      [first],
+      firstCheckpoint,
+      fullProfile: true,
+    );
+    await expectLater(
+        store.beginCreatorImport(author, [second], firstCheckpoint,
+            fullProfile: true),
+        throwsStateError);
+    expect(await store.creatorWorks(creatorId), hasLength(1));
+    await store.db.close();
+    store = await open();
+    final pending = (await store.lastResumableCreatorImport(creatorId))!;
+    expect(pending['status'], 'interrupted');
+    expect(pending['id'], jobId);
+    expect(jsonDecode(pending['result_payload'] as String), firstCheckpoint);
+    await store.resumeCreatorImport(jobId);
+    final lastCheckpoint = {
+      ...firstCheckpoint,
+      'next_cursor': null,
+      'cursors': [0, 20],
+      'works': {first['id']!: 20, second['id']!: 10},
+    };
+    await store.saveCreatorImportPage(jobId, author, [second], lastCheckpoint);
+    await store.updateCreatorImport(jobId,
+        stage: 'transcribing', status: 'paused');
+    await store.db.close();
+    store = await open();
+    final paused = (await store.lastResumableCreatorImport(creatorId))!;
+    expect((paused['id'], paused['stage'], paused['status']),
+        (jobId, 'transcribing', 'paused'));
+    expect(jsonDecode(paused['result_payload'] as String), lastCheckpoint);
+    expect(await store.creatorWorks(creatorId), hasLength(2));
+    await store.resumeCreatorImport(jobId);
+    await expectLater(store.resumeCreatorImport(jobId), throwsStateError);
+    await store.updateCreatorImport(jobId, status: 'complete');
+    expect(await store.lastResumableCreatorImport(creatorId), isNull);
+  });
+
   test('重开数据库后续传同步，作品和任务状态同时提交', () async {
     final dir = await Directory.systemTemp.createTemp('creator-sync-');
     addTearDown(() => dir.delete(recursive: true));
@@ -507,6 +588,20 @@ void main() {
     final methods = <Map<String, Object>>[
       {'id': 'method-a'}
     ];
+    expect(await creatorExpertForQuestions(store, inserted.creatorId), isNull);
+    await store.checkpointCreatorExpertJob(first, 0, 0, methods,
+        completedGroups: []);
+    expect(await creatorExpertForQuestions(store, inserted.creatorId), isNull);
+    await store.checkpointCreatorExpertJob(first, evidence.length, 1, methods,
+        completedGroups: [0]);
+    final early = await creatorExpertForQuestions(store, inserted.creatorId);
+    expect(early?['id'], inserted.creatorId);
+    expect(early?['version'], isNull);
+    expect(jsonDecode(early!['content'] as String)['methods'], methods);
+    expect(await store.publishedCreatorExperts(), isEmpty);
+    await store.pauseCreatorExpertJob(first);
+    expect(await creatorExpertForQuestions(store, inserted.creatorId), early);
+    await store.resumeCreatorExpertJob(first);
     expect(
         await store.publishCreatorExpert(
             creatorId: inserted.creatorId,
@@ -545,6 +640,7 @@ void main() {
     expect(resumed['model_snapshot'], contains('model-a'));
     expect(
         (await store.latestCreatorExpert(inserted.creatorId))!['version'], 1);
+    expect((await creatorExpertForQuestions(store, inserted.creatorId))?['version'], 1);
     final chat = await store
         .saveRoundtableExchange(question: '请给出依据', model: model, replies: [
       {

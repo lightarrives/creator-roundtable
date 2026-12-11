@@ -39,6 +39,7 @@ import 'services/douyin_creator_service.dart';
 import 'services/creator_subtitles.dart';
 import 'services/creator_expert_workflow.dart';
 import 'services/creator_graph_topics.dart';
+import 'services/creator_graph_checkpoint.dart';
 import 'services/creator_graph_precedence.dart';
 import 'creator_skill_preview.dart';
 import 'creator_roundtable_chat.dart';
@@ -99,6 +100,9 @@ final creatorRoundtableModelClientProvider =
     Provider<LocalModelClient>((ref) => LocalModelClient());
 final creatorSeatPortraitServiceProvider =
     Provider<CreatorSeatPortraitService>((ref) => CreatorSeatPortraitService());
+
+final creatorRemoteMediaProvider =
+    Provider<CreatorRemoteMedia Function()>((ref) => CreatorRemoteMedia.new);
 
 final creatorDouyinAdapterProvider = Provider<DouyinCreatorService Function()>(
     (ref) => DouyinCreatorService.new);
@@ -192,11 +196,11 @@ enum _CreatorRailTone { running, warning, error }
           buttonBorder: const Color(0xFFF0BFC7),
         ),
       _CreatorRailTone.warning => (
-          bg: const Color(0xFFFFFBF2),
+          bg: RoundtablePalette.warningSurface,
           border: const Color(0xFFF2DFB6),
           divider: const Color(0xFFF7EAD0),
-          dot: const Color(0xFFD97706),
-          text: const Color(0xFF9A5B04),
+          dot: RoundtablePalette.warningDot,
+          text: RoundtablePalette.warningInk,
           buttonFg: const Color(0xFF8A4F04),
           buttonBorder: const Color(0xFFEBD0A0),
         ),
@@ -299,12 +303,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     String id,
     Future<List<LocalRow>> rows
   })? _workRead;
-  final _backgroundImports = <String,
-      ({
-    ValueNotifier<CreatorImportStatus> status,
-    Future<void> processing,
-    VoidCallback disposeStatus,
-  })>{};
+  final _backgroundImports = <String, _CreatorImportRun>{};
   final _syncMessages = <String, String>{};
   final _syncFailures = <String, _CreatorSyncFailure>{};
   final _syncLogs = <String, List<CreatorSyncLogEntry>>{};
@@ -315,17 +314,37 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   final _runningSyncs = <String, _CreatorSyncRun>{};
   final _syncKnowledgeRequests = <String, Object>{};
   final _mediaMessages = <String, String>{};
+  final _mediaActivity = <String, _CreatorMediaActivity>{};
   final _mediaJobs = <String, CancelToken>{};
   final _portraitJobs = <String, CancelToken>{};
   final _portraitJobChanges = ValueNotifier(0);
   final _portraitFiles = <String, Future<File?>>{};
   final _seatExperts = <(LocalWorkspaceStore, String), Future<LocalRow?>>{};
-  final _creatorRailStates = <(LocalWorkspaceStore, String),
-      Future<({LocalRow? expert, LocalRow? task, LocalRow? pendingSync})>>{};
+  final _creatorRailStates =
+      <(LocalWorkspaceStore, String), Future<_CreatorRailJobs>>{};
+
+  Future<_CreatorRailJobs> _readCreatorRailJobs(
+          LocalWorkspaceStore store, String id) =>
+      _creatorRailStates.putIfAbsent((store, id), () async {
+        final [expert, task, pendingSync, pendingImport] =
+            await Future.wait<LocalRow?>([
+          store.latestCreatorExpert(id),
+          store.lastCreatorExpertJob(id),
+          store.lastResumableCreatorSyncJob(id),
+          store.lastResumableCreatorImport(id),
+        ]);
+        return (
+          expert: expert,
+          task: task,
+          pendingSync: pendingSync,
+          pendingImport: pendingImport
+        );
+      });
 
   void _invalidateCreatorRailState(LocalWorkspaceStore store, String id) {
     _creatorRailStates.remove((store, id));
   }
+
   final _autoPortraitAttempts = <String, String>{};
   final _pendingSeatWrites = <String>{};
   final _reservedSeatSlots = <int, String>{};
@@ -356,6 +375,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   CreatorMediaTranscriber? _transcriber;
   String? _transcriptionProgress;
   final _expertCancels = <String, CancelToken>{};
+  final _expertProgress = <String, double>{};
   Future<void> _topicPublishLock = Future<void>.value();
   LocalWorkspaceStore? _checkedExpertQueue;
   bool _drainingExpertQueue = false;
@@ -380,7 +400,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     }
     _expertCancels.clear();
     for (final run in _backgroundImports.values) {
-      unawaited(run.processing.whenComplete(run.disposeStatus));
+      run.cancel.cancel();
+      unawaited(run.processing.whenComplete(run.status.dispose));
     }
     for (final run in _runningSyncs.values) {
       run.cancel();
@@ -392,6 +413,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       job.cancel();
     }
     _portraitJobChanges.dispose();
+    _chatSession.expertsChanged.dispose();
     super.dispose();
   }
 
@@ -450,6 +472,14 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     final rows = store.creatorWorks(id);
     _workRead = (store: store, revision: _revision, id: id, rows: rows);
     return rows;
+  }
+
+  void _refreshTranscribedWorks(LocalWorkspaceStore store, String creatorId) {
+    final cached = _workRead;
+    if (mounted && cached != null && identical(cached.store, store) &&
+        cached.id == creatorId) {
+      setState(() => _workRead = null);
+    }
   }
 
   Future<bool> _isDouyinChannelConnected() async {
@@ -672,268 +702,603 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       builder: (_) => _AddDouyinCreatorDialog(distill: true, store: store),
     );
     if (!mounted || result == null) return;
-    final status = ValueNotifier<CreatorImportStatus>((
-      stage: CreatorImportStage.saving,
-      activeStage: CreatorImportStage.saving,
-      started: const {CreatorImportStage.saving},
-      message: '正在保存选定范围内的作品…',
-      creatorId: null,
-      workCount: null,
-      mediaSummary: null,
-      portrait: null,
-    ));
-    var statusDisposed = false;
-    void disposeStatus() {
-      if (statusDisposed) return;
-      statusDisposed = true;
-      status.dispose();
-    }
+    final author = result['author'] as Map<String, dynamic>;
+    final sourceId = (author['id'] as String? ?? '').trim();
+    if (sourceId.isEmpty) return;
+    final profiles = await store.creatorProfiles();
+    final creator = profiles
+        .where((row) =>
+            row['source_account_id'] == sourceId && row['channel'] == 'douyin')
+        .firstOrNull;
+    final id = creator?['id'] as String?;
+    final pending =
+        id == null ? null : await store.lastResumableCreatorImport(id);
+    if (!mounted) return;
+    _openCreatorImport(store, sourceId, selectedModel,
+        creator: creator,
+        pending: pending,
+        preview: pending == null ? result : null,
+        showInitialProgress: creator == null);
+  }
 
-    final processing = _finishCreatorImport(
-      store,
-      result,
-      selectedModel,
-      status,
-      isDisposed: () => statusDisposed,
-    );
-    final author = result['author'];
-    final sourceAccountId = author is Map ? '${author['id'] ?? ''}'.trim() : '';
-    var retained = false;
+  String? _currentDistillModel(String? fallback) =>
+      ref.read(roundtableDefaultModelsProvider).value?.distillModel ?? fallback;
+
+  void _openCreatorImport(
+      LocalWorkspaceStore store, String sourceId, String? model,
+      {LocalRow? creator,
+      LocalRow? pending,
+      Map<String, dynamic>? preview,
+      bool restoreStoredWorks = false,
+      bool showInitialProgress = false}) {
+    final current = _backgroundImports[sourceId];
+    if (current?.status.value.stage.inProgress == true) {
+      if (creator != null) _openCreatorWorks(creator, showLogs: true);
+      return;
+    }
+    if (current?.dialogOpen == true) return;
+    final id = creator?['id'];
+    if (_runningSyncs.containsKey(id) ||
+        _mediaJobs.containsKey(id) ||
+        _expertCancels.containsKey(id) ||
+        _openSyncDialogs.contains(id)) {
+      _showNotice('该博主已有任务在进行中，请稍后继续。');
+      return;
+    }
+    final run = current ?? _CreatorImportRun();
+    _startCreatorImport(store, sourceId, run, model,
+        creator: creator,
+        pending: pending,
+        preview: preview,
+        restoreStoredWorks: restoreStoredWorks);
+    if (showInitialProgress) {
+      unawaited(_showCreatorImport(store, sourceId, run, model));
+    } else if (creator != null) {
+      _openCreatorWorks(creator, showLogs: true);
+    }
+  }
+
+  void _startCreatorImport(LocalWorkspaceStore store, String sourceId,
+      _CreatorImportRun run, String? model,
+      {LocalRow? creator,
+      LocalRow? pending,
+      Map<String, dynamic>? preview,
+      bool restoreStoredWorks = false}) {
+    run.reset(_importStage(pending?['stage']), creator?['id'] as String?,
+        pending != null);
+    setState(() {
+      _backgroundImports[sourceId] = run;
+      _creatorListExpanded = true;
+    });
+    run.processing = _finishCreatorImport(
+        store, run, _currentDistillModel(model),
+        creator: creator,
+        pending: pending,
+        preview: preview,
+        restoreStoredWorks: restoreStoredWorks);
+  }
+
+  Future<void> _showCreatorImport(LocalWorkspaceStore store, String sourceId,
+      _CreatorImportRun run, String? model) async {
+    if (run.dialogOpen) return;
+    run.dialogOpen = true;
     try {
-      final background = await _showCreatorImport(status);
-      if (mounted &&
-          sourceAccountId.isNotEmpty &&
-          (background ?? status.value.stage.inProgress)) {
-        final previous = _backgroundImports[sourceAccountId];
-        setState(() {
-          _backgroundImports[sourceAccountId] = (
-            status: status,
-            processing: processing,
-            disposeStatus: disposeStatus,
-          );
-          _creatorListExpanded = true;
-        });
-        retained = true;
-        if (previous != null) {
-          unawaited(previous.processing.whenComplete(previous.disposeStatus));
-        }
-      }
+      await showRoundtableDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => CreatorImportFeedback(
+          status: run.status,
+          mediaActivity: (id) {
+            final activity = _mediaActivity[id];
+            return (
+              archive: activity?.archive,
+              transcription: activity?.transcription,
+              archiveDone: activity?.archiveDone ?? false,
+              restored: activity?.restored,
+            );
+          },
+          logs: (id) => _syncLogs[id] ?? const [],
+          onPause: run.pause,
+          onResume: () async {
+            final id = run.status.value.creatorId;
+            if (id == null || run.status.value.stage.inProgress) return;
+            final profiles = await store.creatorProfiles();
+            final pending = await store.lastResumableCreatorImport(id);
+            final creator =
+                profiles.where((row) => row['id'] == id).firstOrNull;
+            if (!mounted || !dialogContext.mounted ||
+                pending == null ||
+                creator == null ||
+                run.status.value.stage.inProgress) {
+              return;
+            }
+            _startCreatorImport(store, sourceId, run, model,
+                creator: creator, pending: pending);
+            Navigator.of(dialogContext).pop(false);
+            _openCreatorWorks(creator, showLogs: true);
+          },
+          onConfigure: _openDistillSettings,
+          onOpenWorks: (id) => _openCreatorWorks({'id': id}, showLogs: true),
+        ),
+      );
     } finally {
-      await processing;
-      if (!retained) disposeStatus();
+      run.dialogOpen = false;
     }
   }
 
-  Future<bool?> _showCreatorImport(ValueNotifier<CreatorImportStatus> status) {
-    return showRoundtableDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => CreatorImportFeedback(
-        status: status,
-        onOpenWorks: (id) {
-          if (!mounted) return;
-          setState(() {
-            _selectedCreator = id;
-            _selectedWork = null;
-            _tab = 1;
-          });
-        },
-      ),
-    );
-  }
+  void _openDistillSettings() =>
+      context.go('${RoutePaths.modelService}?scope=roundtable');
 
   Future<void> _finishCreatorImport(
-    LocalWorkspaceStore store,
-    Map<String, dynamic> result,
-    String? selectedModel,
-    ValueNotifier<CreatorImportStatus> status, {
-    required bool Function() isDisposed,
-  }) async {
-    String? id;
-    int? count;
-    String? mediaSummary;
-    void report(CreatorImportStage stage, String message) {
-      if (!mounted || isDisposed()) return;
-      final previous = status.value;
-      final activeStage = stage.inProgress ? stage : previous.activeStage;
-      status.value = (
-        stage: stage,
-        activeStage: activeStage,
-        started: {...previous.started, activeStage},
-        message: message,
-        creatorId: id,
-        workCount: count,
-        mediaSummary: mediaSummary,
-        portrait: previous.portrait,
-      );
+      LocalWorkspaceStore store, _CreatorImportRun run, String? selectedModel,
+      {LocalRow? creator,
+      LocalRow? pending,
+      Map<String, dynamic>? preview,
+      bool restoreStoredWorks = false}) async {
+    final cancel = run.cancel;
+    String? id = creator?['id'] as String?;
+    String? jobId;
+    DouyinCreatorService? adapter;
+    String? session;
+    String? pauseSummary;
+    var expertPauseSaved = true;
+    void checkActive() {
+      if (cancel.isCancelled) throw const CreatorWorkflowException('任务已暂停。');
     }
 
-    void reportPortrait(CreatorTaskState state, String message) {
-      if (!mounted || isDisposed()) return;
-      final previous = status.value;
-      status.value = (
-        stage: previous.stage,
-        activeStage: previous.activeStage,
-        started: previous.started,
-        message: previous.message,
-        creatorId: id ?? previous.creatorId,
-        workCount: count ?? previous.workCount,
-        mediaSummary: mediaSummary ?? previous.mediaSummary,
-        portrait: (state: state, message: message),
-      );
+    void report(CreatorImportStage stage, String message) {
+      if (mounted && !cancel.isCancelled) run.update(stage, message: message);
+    }
+
+    void log(String tag, String message,
+        {CreatorSyncLogState state = CreatorSyncLogState.done}) {
+      final creatorId = id;
+      if (mounted && creatorId != null) {
+        _appendCreatorSyncLog(creatorId, tag, message, state: state);
+      }
+    }
+
+    DouyinCreatorService connect() {
+      checkActive();
+      if (adapter case final service?) return service;
+      final service = adapter = ref.read(creatorDouyinAdapterProvider)();
+      unawaited(cancel.whenCancel.then((_) => service.close()));
+      return service;
+    }
+
+    Future<String> readCookie() async {
+      checkActive();
+      if (session case final cookie?) return cookie;
+      final cookie = await Future.any<String>([
+        ref.read(creatorDouyinSessionProvider)().timeout(
+          const Duration(seconds: 15),
+          onTimeout: () => throw const DouyinCreatorException(
+              '读取抖音登录状态超时，请重试或重新连接抖音。'),
+        ),
+        cancel.whenCancel.then<String>((_) =>
+            throw const CreatorWorkflowException('任务已暂停。')),
+      ]);
+      checkActive();
+      if (cookie.isEmpty) {
+        throw const DouyinCreatorException('请先重新连接抖音账号，再继续任务。');
+      }
+      return session = cookie;
     }
 
     try {
-      final single = result['work'] as Map<String, dynamic>?;
-      final incoming = single == null
-          ? (result['posts'] as List).cast<Map<String, dynamic>>()
-          : [single];
-      final author = result['author'] as Map<String, dynamic>;
-      final existing =
-          (await store.creatorProfiles()).map((row) => row['id']).toSet();
-      final saved = await store.importCreatorWorks(author, incoming);
-      id = saved.creatorId;
-      count = incoming.length;
-      if (!mounted) return;
-      setState(() {
-        _selectedCreator = saved.creatorId;
-        _revision++;
-      });
-      if (!existing.contains(saved.creatorId)) {
-        unawaited(_seatImportedCreator(
+      final author = preview?['author'] as Map<String, dynamic>? ??
           {
-            'id': saved.creatorId,
-            'name': author['name'],
-            'avatar_url': author['avatar'],
-            'gender': author['gender'],
-          },
-          onStatus: reportPortrait,
-        ));
+            'id': creator!['source_account_id'],
+            'name': creator['name'],
+            'bio': creator['bio'],
+            'avatar': creator['avatar_url'],
+            'followers': creator['followers'],
+            'works': creator['work_count'],
+          };
+      final authorId = author['id'] as String;
+      final incoming = <Map<String, dynamic>>[
+        if (preview?['work'] case final Map<String, dynamic> single)
+          single
+        else if (preview?['posts'] case final List posts)
+          ...posts.cast<Map<String, dynamic>>(),
+      ];
+      final fullProfile = (preview?['work']) == null;
+      final declaredTotal = fullProfile && !restoreStoredWorks
+          ? (author['works'] as num?)?.toInt()
+          : null;
+      void recordSavedPages(Map<String, dynamic> checkpoint) {
+        final saved = (checkpoint['works'] as Map).length;
+        final pages = (checkpoint['cursors'] as List).length;
+        pauseSummary = declaredTotal != null && declaredTotal > 0 &&
+                declaredTotal >= saved
+            ? '同步作品 $saved / $declaredTotal 条，已保存 $pages 页'
+            : '同步作品，已保存 $saved 条作品、$pages 页';
       }
-      var allWorks = <Map<String, dynamic>>[...incoming];
-      final nextCursor = single == null ? result['next_cursor'] : null;
-      final authorId = '${author['id'] ?? ''}'.trim();
-      if (single == null && nextCursor is int && authorId.isNotEmpty) {
-        final cookie = await ref.read(creatorDouyinSessionProvider)();
-        if (!mounted) return;
-        if (cookie.isNotEmpty) {
-          final collected = await _continueFullProfileImport(
-            store: store,
-            creatorId: saved.creatorId,
-            author: author,
-            initialWorks: incoming,
-            nextCursor: nextCursor,
-            cookie: cookie,
-            selectedModel: selectedModel,
-            onProgress: (loadedCount, message) {
-              count = loadedCount;
-              report(CreatorImportStage.saving, message);
-            },
-          );
-          if (!mounted) return;
-          if (collected.interruptedMessage != null) {
-            if (collected.works.isNotEmpty) {
-              mediaSummary = await _archiveRemoteMedia(
-                store,
-                saved.creatorId,
-                collected.works,
-                transcribeAllArchived: true,
-                onProgress: (message) {
-                  if (status.value.activeStage !=
-                      CreatorImportStage.transcribing) {
-                    report(CreatorImportStage.downloading, message);
-                  }
-                },
-                onTranscribing: (message) =>
-                    report(CreatorImportStage.transcribing, message),
-              );
-              if (!mounted) return;
-            }
-            report(
-              CreatorImportStage.saved,
-              '已保存 ${count ?? incoming.length} 条作品（${collected.interruptedMessage}；断点已保留，可在博主详情点「继续同步」接着拉取剩余作品并蒸馏）。',
-            );
-            return;
+      String? adoptedSyncId;
+      Map<String, dynamic> checkpoint;
+      if (restoreStoredWorks) {
+        final savedWorks = await store.creatorWorks(id!);
+        checkpoint = {
+          'author_id': authorId,
+          'next_cursor': null,
+          'cursors': <int>[],
+          'persisted': true,
+          'works': {
+            for (final work in savedWorks)
+              if (work['source_work_id'] case final String sourceId)
+                sourceId: (work['published_at'] as int? ?? 0) ~/ 1000,
+          },
+        };
+        final savedImport = await store.beginCreatorImport(
+            author, const [], checkpoint,
+            fullProfile: false);
+        jobId = savedImport.jobId;
+      } else if (pending != null) {
+        checkpoint = _syncCheckpoint(pending)!;
+        final activeJob = pending['id'] as String;
+        await store.resumeCreatorImport(activeJob);
+        jobId = activeJob;
+      } else {
+        final prior = id != null && fullProfile
+            ? await store.lastResumableCreatorSyncJob(id)
+            : null;
+        final saved = prior != null && _syncLatest(prior) == null
+            ? _syncCheckpoint(prior)
+            : null;
+        if (saved?['persisted'] == true && saved?['author_id'] == authorId) {
+          adoptedSyncId = prior!['id'] as String;
+        }
+        checkpoint = {
+          if (adoptedSyncId != null) ...saved!,
+          'author_id': authorId,
+          'next_cursor': adoptedSyncId != null
+              ? saved!['next_cursor']
+              : (preview?['next_cursor']),
+          'cursors': adoptedSyncId != null ? saved!['cursors'] : [0],
+          'persisted': true,
+          'works': <String, Object?>{
+            if (adoptedSyncId != null)
+              ...((saved!['works'] as Map).cast<String, Object?>()),
+            for (final work in incoming)
+              work['id'] as String: work['published_at'] ?? 0,
+          },
+        };
+        final savedImport = await store.beginCreatorImport(
+            author, incoming, checkpoint,
+            fullProfile: fullProfile, adoptSyncJob: adoptedSyncId);
+        final isNew = id == null;
+        id = savedImport.creatorId;
+        jobId = savedImport.jobId;
+        if (mounted) {
+          run.update(run.status.value.stage, creatorId: id);
+          setState(() {
+            _selectedCreator = id;
+            _invalidateCreatorRailState(store, savedImport.creatorId);
+            _revision++;
+          });
+          if (isNew && !cancel.isCancelled) {
+            unawaited(_seatImportedCreator({
+              'id': id,
+              'name': author['name'],
+              'avatar_url': author['avatar'],
+              'gender': author['gender'],
+            }, onStatus: (state, message) {
+              if (mounted) run.updatePortrait(state, message);
+            }));
           }
-          allWorks = collected.works;
-          count = allWorks.length;
         }
       }
-      mediaSummary = await _archiveRemoteMedia(
-        store,
-        saved.creatorId,
-        allWorks,
-        transcribeAllArchived: single == null,
-        onProgress: (message) {
-          if (status.value.activeStage != CreatorImportStage.transcribing) {
-            report(CreatorImportStage.downloading, message);
-          }
-        },
-        onTranscribing: (message) =>
-            report(CreatorImportStage.transcribing, message),
-      );
-      if (!mounted) return;
-      final works = await store.creatorWorks(saved.creatorId);
-      final current = await store.latestCreatorExpert(saved.creatorId);
+      final activeCreator = id!;
+      final activeJob = jobId;
+      final byId = {for (final work in incoming) work['id'] as String: work};
+      if (run.status.value.activeStage == CreatorImportStage.saving) {
+        recordSavedPages(checkpoint);
+      }
+      checkActive();
+      if (pending != null || adoptedSyncId != null) {
+        final stage = adoptedSyncId != null && checkpoint['next_cursor'] == null
+            ? CreatorImportStage.downloading : _importStage(pending?['stage']);
+        if (stage != CreatorImportStage.analyzing) {
+          final savedWorks = (checkpoint['works'] as Map).length;
+          final pages = (checkpoint['cursors'] as List).length;
+          log('恢复', '已保留 $savedWorks 条作品（$pages 页），继续${stage.stepLabel}。');
+        }
+      }
+      if (checkpoint['next_cursor'] is int) {
+        report(CreatorImportStage.saving, '正在读取抖音登录状态…');
+        final cookie = await readCookie();
+        final service = connect();
+        var pages = (checkpoint['cursors'] as List).length;
+        Future<void> waitBeforePage(Duration delay, int completedPages) async {
+          checkActive();
+          final seconds = (delay.inMilliseconds / 1000).ceil();
+          report(CreatorImportStage.saving,
+              '已读取第 $completedPages 页，防风控随机休眠 $seconds 秒…');
+          await waitDouyinPause(delay, cancel.whenCancel.then<void>((_) {}));
+          checkActive();
+        }
+
+        final pageDelay = ref.read(creatorDouyinPagePauseProvider);
+        final delay = pageDelay(pages);
+        if (delay > Duration.zero) await waitBeforePage(delay, pages);
+        await collectDouyinWorks(
+          authorId: authorId,
+          checkpoint: checkpoint,
+          archivedAuthor: author,
+          fetch: (cursor, count) {
+            checkActive();
+            pages++;
+            report(CreatorImportStage.saving, '正在读取第 $pages 页公开作品…');
+            return service.readAuthorPage(
+                cookie: cookie,
+                authorId: authorId,
+                cursor: cursor,
+                count: count,
+                onStatus: (message) =>
+                    report(CreatorImportStage.saving, '第 $pages 页 · $message'));
+          },
+          onPersistPage: (pageAuthor, pageWorks, progress) async {
+            checkActive();
+            await store.saveCreatorImportPage(
+                activeJob, pageAuthor, pageWorks, progress);
+            checkpoint = Map<String, dynamic>.from(progress);
+            recordSavedPages(checkpoint);
+            byId.addEntries(
+                pageWorks.map((work) => MapEntry(work['id'] as String, work)));
+            if (mounted) {
+              final count = (progress['works'] as Map).length;
+              run.update(run.status.value.stage, workCount: count);
+              setState(() => _revision++);
+              log('同步', '第 $pages 页已保存，累计 $count 条作品。');
+            }
+          },
+          pageDelay: pageDelay,
+          onPause: waitBeforePage,
+        );
+      }
+      checkActive();
+      final workIds = (checkpoint['works'] as Map).keys.cast<String>().toSet();
+      if (mounted) {
+        run.update(run.status.value.stage, workCount: workIds.length);
+      }
+      if (pending?['stage'] != 'analyzing') {
+        final mediaStage = pending?['stage'] == 'transcribing'
+            ? CreatorImportStage.transcribing
+            : CreatorImportStage.downloading;
+        pauseSummary = null;
+        report(mediaStage, '正在检查已归档的媒体和逐字稿…');
+        final needsRestore =
+            pending != null || adoptedSyncId != null || restoreStoredWorks;
+        final (mediaInputs, archivedWorks) = needsRestore
+            ? await _restoreCreatorMediaInputs(
+                store, activeCreator, workIds, byId, cancel)
+            : (byId.values.where((work) =>
+                work.containsKey('media_url') ||
+                work.containsKey('subtitle_url') ||
+                (work['images'] as List?)?.isNotEmpty == true).toList(), 0);
+        checkActive();
+        final summary = await _archiveRemoteMedia(
+            store, activeCreator, mediaInputs,
+            workIds: workIds,
+            transcribeAllArchived: true,
+            cancellation: cancel,
+            resuming: needsRestore,
+            archivedWorks: archivedWorks,
+            onPaused: (summary) => pauseSummary = summary,
+            resolveWork: needsRestore ? (workId, reportStatus) async {
+              if (session == null) reportStatus('正在准备获取作品媒体地址…');
+              final cookie = await readCookie();
+              checkActive();
+              final service = connect();
+              return Future.any<Map<String, dynamic>>([
+                service.readSyncedWork(cookie: cookie, authorId: authorId,
+                    workId: workId, onStatus: reportStatus).timeout(
+                  const Duration(seconds: 90),
+                  onTimeout: () {
+                    service.close();
+                    throw const DouyinCreatorException('获取作品媒体地址超时，可继续重试。');
+                  },
+                ),
+                cancel.whenCancel.then<Map<String, dynamic>>((_) =>
+                    throw const CreatorWorkflowException('任务已暂停。')),
+              ]);
+            } : null,
+            onProgress: (message) {
+              if (run.status.value.activeStage !=
+                  CreatorImportStage.transcribing) {
+                report(CreatorImportStage.downloading, message);
+              }
+            },
+            onTranscribing: (message) =>
+                report(CreatorImportStage.transcribing, message),
+            onDownloadsComplete: () async {
+              await store.updateCreatorImport(activeJob, stage: 'transcribing');
+              if (run.status.value.activeStage != CreatorImportStage.transcribing) {
+                report(CreatorImportStage.transcribing, '正在检查待转写作品…');
+              }
+            },
+            requireMedia: true);
+        checkActive();
+        if (mounted) run.update(run.status.value.stage, mediaSummary: summary);
+        await store.updateCreatorImport(activeJob, stage: 'analyzing');
+      }
+      checkActive();
+      final works = await store.creatorWorks(activeCreator);
+      final current = await store.latestCreatorExpert(activeCreator);
+      final expertTask = await store.lastCreatorExpertJob(activeCreator);
+      checkActive();
       final evidence = creatorEvidence(works);
-      final originalEvidence = current?['evidence'] as String? ?? '[]';
-      if (!mounted) return;
-      if (current != null &&
-          !creatorEvidenceHasChanged(evidence, originalEvidence)) {
-        report(CreatorImportStage.saved, '沿用此前发布的专家版本，可参与圆桌问答。');
-        return;
-      }
-      if (evidence.isEmpty ||
-          selectedModel == null ||
-          _expertCancels.containsKey(saved.creatorId)) {
-        final message = evidence.isEmpty
-            ? '专家待补充作品。请先转写归档媒体、导入字幕或补充图文内容。'
-            : selectedModel == null
-                ? '作品已保存。请先前往「配置」配置可用模型，再回详情继续生成。'
-                : '该博主已在蒸馏中，可在博主详情查看进度。';
-        report(CreatorImportStage.saved, message);
-        return;
-      }
-      final pending = await store.lastCreatorExpertJob(saved.creatorId);
-      if (!mounted) return;
-      final resumeExpert = pending != null &&
-          {'failed', 'interrupted'}.contains(pending['status']) &&
-          _matchesModelSnapshot(pending, selectedModel) &&
+      final resumeExpert = _canResumeDistill(expertTask) &&
+          (pending?['stage'] == 'analyzing' ||
+              !creatorEvidenceHasChanged(
+                  evidence, expertTask!['source_snapshot'] as String));
+      var message = '已提炼方法并发布专家，可参与圆桌问答。';
+      var finished = CreatorImportStage.published;
+      if (!resumeExpert &&
+          current != null &&
           !creatorEvidenceHasChanged(
-              evidence, pending['source_snapshot'] as String);
-      final published = await _distillCreator(
-        store,
-        {'id': saved.creatorId},
-        resumeExpert ? const [] : works,
-        selectedModel,
-        retry: resumeExpert ? pending : null,
-        onProgress: (message) => report(CreatorImportStage.analyzing, message),
-      );
-      if (!mounted) return;
-      report(
-        published ? CreatorImportStage.published : CreatorImportStage.failed,
-        published
-            ? '已提炼方法并发布专家，可参与圆桌问答。'
-            : _expertMessages[saved.creatorId] ?? '请在博主详情查看任务结果。',
-      );
+              evidence, current['evidence'] as String? ?? '[]')) {
+        finished = CreatorImportStage.saved;
+        message = '沿用此前发布的专家版本，可参与圆桌问答。';
+      } else if (!resumeExpert && evidence.isEmpty) {
+        finished = CreatorImportStage.saved;
+        message = '专家待补充作品。请先转写归档媒体、导入字幕或补充图文内容。';
+      } else {
+        pauseSummary = null;
+        report(CreatorImportStage.analyzing, '正在准备蒸馏…');
+        final published = await _distillCreator(
+            store, {'id': activeCreator}, works, selectedModel,
+            retry: resumeExpert ? expertTask : null,
+            cancellation: cancel,
+            requireComplete: true,
+            resumeWithDefault: resumeExpert,
+            onPaused: (summary, saved) {
+              pauseSummary = summary;
+              expertPauseSaved = saved;
+            },
+            onProgress: (message) =>
+                report(CreatorImportStage.analyzing, message));
+        if (!published) {
+          checkActive();
+          final reason = _expertMessages[activeCreator] ?? '请在博主详情查看任务结果。';
+          if (!reason.contains('暂未提炼出可复用的方法/观点')) {
+            throw CreatorWorkflowException(reason);
+          }
+          finished = CreatorImportStage.saved;
+          message = reason;
+        }
+      }
+      await store.updateCreatorImport(activeJob, status: 'complete');
+      if (mounted) run.update(finished, message: message);
     } catch (error) {
-      final message = error is StateError
-          ? error.message.toString()
-          : '处理未完成，请检查网络及本机存储后重试。';
-      report(CreatorImportStage.failed, message);
+      final pauseRequested = cancel.isCancelled && run.pauseRequested;
+      final paused = pauseRequested && expertPauseSaved && jobId != null;
+      var message = pauseRequested
+          ? paused
+              ? '已暂停 · ${pauseSummary ?? run.status.value.activeStage.stepLabel}。'
+              : jobId == null
+                  ? '已停止，添加任务尚未建立。'
+                  : '无法保存任务状态，请重新打开应用后继续。'
+          : switch (error) {
+              StateError(:final message) => message,
+              CreatorWorkflowException(:final message) => message,
+              DouyinCreatorException(:final message) => message,
+              _ => '处理未完成，请检查网络及本机存储后重试。',
+            };
+      var savedPause = paused;
+      if (jobId != null) {
+        try {
+          await store.updateCreatorImport(jobId,
+              status: paused
+                  ? 'paused'
+                  : (cancel.isCancelled ? 'interrupted' : 'failed'),
+              error: paused ? null : message);
+        } catch (_) {
+          savedPause = false;
+          message = '无法保存任务状态，请重新打开应用后继续。';
+        }
+      }
+      if (mounted) {
+        if (savedPause && id != null && !_syncLogsOpen.contains('closed:$id')) {
+          _syncLogsOpen.add(id);
+        }
+        log(savedPause ? '暂停' : '中断', message,
+            state: savedPause
+                ? CreatorSyncLogState.warning
+                : CreatorSyncLogState.error);
+        run.update(
+            savedPause ? CreatorImportStage.paused : CreatorImportStage.failed,
+            message: message,
+            canResume: jobId != null,
+            needsModel: _isDistillModelSetupError(message));
+      }
+    } finally {
+      adapter?.close();
+      if (mounted && id != null) {
+        setState(() {
+          _invalidateCreatorRailState(store, id!);
+          _revision++;
+        });
+      }
     }
   }
 
-  bool _matchesModelSnapshot(LocalRow job, String? selectedModel) {
-    if (selectedModel == null) return false;
-    try {
-      final snap = jsonDecode(job['model_snapshot'] as String) as Map;
-      return jsonEncode([snap['provider_id'], snap['model_id']]) ==
-          selectedModel;
-    } catch (_) {
+  Future<(List<Map<String, dynamic>>, int)> _restoreCreatorMediaInputs(
+    LocalWorkspaceStore store,
+    String creatorId,
+    Set<String> workIds,
+    Map<String, Map<String, dynamic>> available,
+    CancelToken cancel,
+  ) async {
+    final (:activeRoot, :fallbackRoots) = await _mediaStorageDirectories();
+    final roots = [activeRoot, ...fallbackRoots];
+    final inputs = {...available};
+    var archivedWorks = 0;
+    Future<bool> archivedFileExists(String directory, String name) async {
+      for (final root in roots) {
+        if (await File('${root.path}/$directory/$name').exists()) return true;
+      }
       return false;
     }
+
+    for (final work in await store.creatorWorks(creatorId)) {
+      if (cancel.isCancelled) break;
+      final id = work['source_work_id'];
+      if (id is! String || !workIds.contains(id)) {
+        continue;
+      }
+      final metadata = _creatorWorkMetadata(work);
+      final images = (metadata['images'] as List? ?? const []).cast<String>();
+      if (images.isNotEmpty) {
+        var complete = true;
+        for (final (index, source) in images.indexed) {
+          final name = creatorArchivedImageName(metadata, index, source);
+          if (name == null || !await archivedFileExists('images', name)) {
+            complete = false;
+            inputs.putIfAbsent(id, () => {'id': id, 'images': images});
+            break;
+          }
+        }
+        if (complete) {
+          archivedWorks++;
+          inputs.remove(id);
+        }
+        continue;
+      }
+      if ((metadata['article_body'] as String? ?? '').trim().isNotEmpty) {
+        inputs.remove(id);
+        continue;
+      }
+      final archived = creatorArchivedMediaName(metadata);
+      if (archived != null && await archivedFileExists('media', archived)) {
+        archivedWorks++;
+        inputs.remove(id);
+        continue;
+      }
+      if (cancel.isCancelled) break;
+      inputs.putIfAbsent(id, () => {'id': id, 'restore_media': true});
+    }
+    return (inputs.values.toList(), archivedWorks);
   }
+
+  Map _creatorWorkMetadata(LocalRow work) {
+    final raw = work['metadata'];
+    if (raw is! String || raw.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is Map ? decoded : const {};
+    } on FormatException {
+      return const {};
+    }
+  }
+
+  bool _hasImportedArticle(LocalRow work) =>
+      (_creatorWorkMetadata(work)['article_body'] as String? ?? '')
+          .trim()
+          .isNotEmpty;
+
+  bool _canResumeDistill(LocalRow? task) =>
+      const {'failed', 'interrupted', 'paused'}.contains(task?['status']);
 
   bool _hasDistillCheckpoint(LocalRow job) {
     try {
@@ -943,224 +1308,6 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           (result['batch'] as int? ?? 0) > 0;
     } catch (_) {
       return false;
-    }
-  }
-
-  Future<({List<Map<String, dynamic>> works, String? interruptedMessage})>
-      _continueFullProfileImport({
-    required LocalWorkspaceStore store,
-    required String creatorId,
-    required Map<String, dynamic> author,
-    required List<Map<String, dynamic>> initialWorks,
-    required int nextCursor,
-    required String cookie,
-    required String? selectedModel,
-    required void Function(int totalWorks, String message) onProgress,
-  }) async {
-    final authorId = '${author['id'] ?? ''}'.trim();
-    if (_runningSyncs.containsKey(creatorId)) {
-      return (
-        works: initialWorks,
-        interruptedMessage: '该博主已有同步任务在进行中',
-      );
-    }
-    final run = _CreatorSyncRun(
-      ref.read(creatorDouyinAdapterProvider)(),
-      latest: null,
-    );
-    _attachCreatorSyncRunLogs(creatorId, run);
-    setState(() {
-      _runningSyncs[creatorId] = run;
-      _syncFailures.remove(creatorId);
-      _syncLogs[creatorId] = run.logs;
-      _syncLogsOpen.remove('closed:$creatorId');
-    });
-    final collectedById = <String, Map<String, dynamic>>{
-      for (final work in initialWorks)
-        if (work['id'] is String) work['id'] as String: work,
-    };
-    final persistedIds = collectedById.keys.toSet();
-    final initialCheckpoint = <String, Object?>{
-      'author_id': authorId,
-      'next_cursor': nextCursor,
-      'cursors': [0],
-      'persisted': true,
-      'works': {
-        for (final work in initialWorks)
-          if (work['id'] is String && work['published_at'] is num)
-            work['id'] as String: work['published_at'] as num,
-      },
-    };
-    void progress(String message) {
-      if (!mounted || run.cancelled) return;
-      setState(() => run.update(message));
-      onProgress(collectedById.length, message);
-    }
-
-    String? syncJobId;
-    try {
-      final pending = await store.lastResumableCreatorSyncJob(creatorId);
-      final savedCheckpoint = pending != null && _syncLatest(pending) == null
-          ? _syncCheckpoint(pending)
-          : null;
-      final canResumeSaved = savedCheckpoint != null &&
-          savedCheckpoint['author_id'] == authorId &&
-          savedCheckpoint['next_cursor'] is int;
-      final effectiveCheckpoint = canResumeSaved
-          ? <String, Object?>{
-              ...savedCheckpoint,
-              'works': <String, Object?>{
-                ...((savedCheckpoint['works'] as Map?)?.cast<String, Object?>() ??
-                    const {}),
-                for (final work in initialWorks)
-                  if (work['id'] is String && work['published_at'] is num)
-                    work['id'] as String: work['published_at'] as num,
-              },
-            }
-          : initialCheckpoint;
-      final activeJob = await store.beginCreatorSyncJob(
-        creatorId,
-        latest: null,
-        model: selectedModel,
-        resumeId: canResumeSaved ? pending!['id'] as String : null,
-      );
-      syncJobId = activeJob;
-      await store.checkpointCreatorSyncJob(activeJob, effectiveCheckpoint);
-      run.recordCheckpoint(effectiveCheckpoint);
-      var pages = run.pages;
-      var restored = 0;
-      if (canResumeSaved) {
-        progress(
-            '检测到上次同步断点（已读 $pages 页 · 已记录 ${run.works} 条），将从断点继续拉取剩余作品…');
-      }
-      final pageDelay = ref.read(creatorDouyinPagePauseProvider);
-      final initialPause = pageDelay(pages);
-      if (initialPause > Duration.zero) {
-        final seconds = (initialPause.inMilliseconds / 1000).ceil();
-        progress(canResumeSaved
-            ? '准备从第 ${pages + 1} 页续拉，防风控随机休眠 $seconds 秒…'
-            : '第 1 页已保存（共 ${collectedById.length} 条），防风控随机休眠 $seconds 秒…');
-        await waitDouyinPause(initialPause, run.cancelledFuture);
-        run.checkActive();
-      }
-      final result = await collectDouyinWorks(
-        authorId: authorId,
-        latest: null,
-        checkpoint: effectiveCheckpoint,
-        archivedAuthor: author,
-        fetch: (cursor, count) async {
-          run.checkActive();
-          pages++;
-          progress('正在读取第 $pages 页公开作品（已保存 ${collectedById.length} 条）…');
-          return run.adapter.readAuthorPage(
-            cookie: cookie,
-            authorId: authorId,
-            cursor: cursor,
-            count: count,
-            onStatus: (status) => progress('第 $pages 页 · $status'),
-          );
-        },
-        onPageWorks: (pageAuthor, pageWorks) async {
-          run.checkActive();
-          await store.importCreatorWorks(pageAuthor, pageWorks);
-          for (final work in pageWorks) {
-            if (work['id'] case final String workId) {
-              collectedById[workId] = work;
-              persistedIds.add(workId);
-            }
-          }
-          if (mounted) setState(() => _revision++);
-          progress('第 $pages 页已落库，累计保存 ${collectedById.length} 条作品');
-        },
-        onPage: (checkpoint) async {
-          run.checkActive();
-          await store.checkpointCreatorSyncJob(activeJob, checkpoint);
-          run.recordCheckpoint(checkpoint);
-        },
-        pageDelay: pageDelay,
-        onPause: (delay, completedPages) async {
-          run.checkActive();
-          final seconds = (delay.inMilliseconds / 1000).ceil();
-          final batchCooldown = completedPages > 0 && completedPages % 5 == 0;
-          progress(batchCooldown
-              ? '已读取第 $completedPages 页（共 ${collectedById.length} 条），防风控冷却休眠 $seconds 秒…'
-              : '已读取第 $completedPages 页（共 ${collectedById.length} 条），防风控随机休眠 $seconds 秒…');
-          await waitDouyinPause(delay, run.cancelledFuture);
-          run.checkActive();
-        },
-        restoreWork: (workId) async {
-          run.checkActive();
-          restored++;
-          progress('正在补取已读取页的第 $restored 条作品详情…');
-          return run.adapter.readSyncedWork(
-            cookie: cookie,
-            authorId: authorId,
-            workId: workId,
-            onStatus: (_) {},
-          );
-        },
-      );
-      run.checkActive();
-      run.saving = true;
-      final remaining = [
-        for (final work in result.works)
-          if (!persistedIds.contains(work['id'])) work,
-      ];
-      await store.importCreatorWorks(
-        result.author,
-        remaining,
-        syncJobId: activeJob,
-      );
-      for (final work in remaining) {
-        if (work['id'] case final String workId) collectedById[workId] = work;
-      }
-      if (mounted) {
-        final summary = '全部公开作品已同步，共 ${collectedById.length} 条。';
-        run.savedSummary = summary;
-        run.finish(summary);
-        setState(() {
-          _syncMessages[creatorId] = summary;
-          _revision++;
-        });
-      }
-      return (works: collectedById.values.toList(), interruptedMessage: null);
-    } catch (error) {
-      final message = run.cancelled
-          ? _CreatorSyncRun.cancelledMessage
-          : switch (error) {
-              DouyinCreatorException(:final message) => message,
-              StateError(:final message) => message.toString(),
-              _ => '分页拉取中断，请确认抖音登录状态和网络后继续。',
-            };
-      if (syncJobId != null) {
-        try {
-          await store.failCreatorJob(syncJobId, message);
-        } catch (_) {
-          // Best-effort checkpoint status update.
-        }
-      }
-      if (mounted) {
-        run.finish(message, failed: true);
-        setState(() => _syncFailures[creatorId] = (
-              message: message,
-              requiresLogin: !run.cancelled &&
-                  error is DouyinCreatorException &&
-                  error.requiresLogin,
-              latest: null,
-            ));
-      }
-      return (
-        works: collectedById.values.toList(),
-        interruptedMessage: message,
-      );
-    } finally {
-      run.adapter.close();
-      if (mounted) {
-        setState(() {
-          _runningSyncs.remove(creatorId);
-          _invalidateCreatorRailState(store, creatorId);
-        });
-      }
     }
   }
 
@@ -1592,10 +1739,18 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     );
   }
 
-  void _openCreatorWorks(LocalRow creator) {
+  void _openCreatorWorks(LocalRow creator, {bool showLogs = false}) {
+    if (!mounted) return;
+    final id = creator['id'] as String;
     setState(() {
-      _selectedCreator = creator['id'] as String;
-      _selectedWork = null;
+      if (showLogs) {
+        _syncLogsOpen.add(id);
+        _syncLogsOpen.remove('closed:$id');
+      }
+      if (_tab != 1 || _selectedCreator != id || !showLogs) {
+        _selectedWork = null;
+      }
+      _selectedCreator = id;
       _creatorDetailTab = 0;
       _tab = 1;
     });
@@ -1763,7 +1918,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       final published = _chatSession.selected == null
           ? await _roundtableExpertsFor(store, creators)
           : [
-              if (await store.latestCreatorExpert(id)
+              if (await creatorExpertForQuestions(store, id)
                   case final LocalRow expert)
                 expert
             ];
@@ -1791,7 +1946,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     return FutureBuilder<LocalRow?>(
       key: ValueKey(id),
       future: _seatExperts
-          .putIfAbsent((store, id), () => store.latestCreatorExpert(id)),
+          .putIfAbsent((store, id), () => creatorExpertForQuestions(store, id)),
       builder: (context, snapshot) => _seatBadgeLabel(
         creator,
         ready: snapshot.hasData,
@@ -1883,9 +2038,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                         ),
                       ],
                     ),
-                    if (pending)
-                      const Text('暂不可问',
-                          style: TextStyle(color: Colors.white70, fontSize: 10)),
+                    if (pending || ready)
+                      Text(pending ? '暂不可问' : '可问',
+                          style: const TextStyle(color: Colors.white70, fontSize: 10)),
                   ],
                 ),
               ),
@@ -2936,7 +3091,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               progress,
               store: store,
               model: model,
-              onOpenDetail: () => onSelect(creator),
+              onOpenDetail: () => _openCreatorWorks(creator, showLogs: true),
             );
           },
         )),
@@ -3050,24 +3205,30 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     }
 
     Widget buildPersistedJobItem() {
-      return FutureBuilder<
-          ({LocalRow? expert, LocalRow? task, LocalRow? pendingSync})>(
+      return FutureBuilder<_CreatorRailJobs>(
         key: ValueKey('creator-rail-job-$id'),
-        future: _creatorRailStates.putIfAbsent((store, id), () async {
-          final results = await Future.wait<LocalRow?>([
-            store.latestCreatorExpert(id),
-            store.lastCreatorExpertJob(id),
-            store.lastResumableCreatorSyncJob(id),
-          ]);
-          return (
-            expert: results[0],
-            task: results[1],
-            pendingSync: results[2],
-          );
-        }),
+        future: _readCreatorRailJobs(store, id),
         builder: (context, snapshot) {
           final state = snapshot.data;
           if (state == null) return tile;
+          if (state.pendingImport case final pending?) {
+            final stage = _importStage(pending['stage']);
+            if (_isDistillModelSetupError('${pending['error'] ?? ''}')) {
+              return buildGroupedStatus(
+                  label: '需配置模型',
+                  tone: _CreatorRailTone.warning,
+                  actionLabel: '去查看',
+                  onAction: onOpenDetail);
+            }
+            return buildGroupedStatus(
+              label: '${_importStatusLabel(pending)} · ${stage.stepLabel}',
+              tone: _CreatorRailTone.warning,
+              actionLabel: stage.resumeLabel,
+              onAction: () => _openCreatorImport(
+                  store, creator['source_account_id'] as String, model,
+                  creator: creator, pending: pending),
+            );
+          }
           final task = state.task;
           final status = task?['status'];
           if (status == 'queued') {
@@ -3083,7 +3244,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               _mediaJobs.containsKey(id) ||
               _runningSyncs.containsKey(id) ||
               _openSyncDialogs.contains(id);
-          if (task != null && status == 'interrupted') {
+          if (task != null &&
+              const {'interrupted', 'paused'}.contains(status)) {
             return buildGroupedStatus(
               label: '已暂停',
               tone: _CreatorRailTone.warning,
@@ -3131,7 +3293,11 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     Widget buildLiveItem() {
       String? label;
       var isError = false;
-      if (run != null) {
+      if (_mediaActivity[id] case final activity?) {
+        label = activity.transcription == null
+            ? '归档中'
+            : activity.archiveDone ? '转写中' : '归档与转写中';
+      } else if (run != null) {
         final status = run.status;
         label = status.contains('转写') || status.contains('逐字稿')
             ? '转写中'
@@ -3186,18 +3352,21 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                     ))
               : null;
           final importLabel = switch (value.stage) {
-            CreatorImportStage.saving =>
-              portraitActive ? '保存中 · 生成形象中' : '保存中',
+            CreatorImportStage.saving => portraitActive ? '保存中 · 生成形象中' : '保存中',
             CreatorImportStage.downloading =>
               portraitActive ? '归档中 · 生成形象中' : '归档中',
             CreatorImportStage.transcribing =>
               portraitActive ? '转写中 · 生成形象中' : '转写中',
             CreatorImportStage.analyzing =>
               portraitActive ? '蒸馏中 · 生成形象中' : '蒸馏中',
-            CreatorImportStage.saved || CreatorImportStage.published =>
+            CreatorImportStage.pausing => '正在暂停…',
+            CreatorImportStage.paused => '已暂停',
+            CreatorImportStage.saved ||
+            CreatorImportStage.published =>
               portraitActive ? '生成形象中' : null,
             CreatorImportStage.failed => failedStatus!.label,
           };
+          if (value.canResume) return buildPersistedJobItem();
           if (importLabel != null) {
             return buildGroupedStatus(
               label: importLabel,
@@ -3526,7 +3695,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   }
 
   Widget _syncKnowledgeActions(LocalWorkspaceStore store, LocalRow creator,
-      List<LocalRow> works, String? model) {
+      List<LocalRow> works, String? model,
+      {LocalRow? pendingImport}) {
     final id = creator['id'] as String;
     final evidence = creatorEvidence(works);
     final pendingMedia = <String>{};
@@ -3568,9 +3738,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             _mediaJobs.containsKey(id) ||
             _runningSyncs.containsKey(id);
         if (running) return const SizedBox.shrink();
-        final canResume = !activeDistill &&
-            task != null &&
-            {'failed', 'interrupted'}.contains(task['status']);
+        final canResume =
+            !activeDistill && task != null && _canResumeDistill(task);
         final sameUnfinishedEvidence = canResume &&
             !creatorEvidenceHasChanged(
                 evidence, task['source_snapshot'] as String);
@@ -3612,7 +3781,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           return roundtableSecondaryButtonStyle(minHeight: 30).copyWith(
             backgroundColor: const WidgetStatePropertyAll(Colors.white),
             foregroundColor: WidgetStatePropertyAll(colors.buttonFg),
-            side: WidgetStatePropertyAll(BorderSide(color: colors.buttonBorder)),
+            side:
+                WidgetStatePropertyAll(BorderSide(color: colors.buttonBorder)),
           );
         }
 
@@ -3644,19 +3814,19 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           );
         }
 
+        if (pendingImport != null && !canResume) return const SizedBox.shrink();
         if (canResume) {
-          final hasCheckpoint = _hasDistillCheckpoint(task) &&
-              (model == null || _matchesModelSnapshot(task, model));
-          final baseError = '${task['error'] ?? '可沿用原模型和作品继续'}';
+          final hasCheckpoint = _hasDistillCheckpoint(task);
+          final baseError = '${task['error'] ?? '可沿用已保存的蒸馏进度'}';
           final description = canPrepare && !hasCheckpoint
               ? '$baseError（另有 ${pendingMedia.length} 条作品待转写，继续时会自动补齐）'
               : baseError;
           final isFailed = task['status'] == 'failed';
           final missingMaterial =
               isFailed && _isMissingMaterialError(baseError);
-          final tone = missingMaterial
-              ? _CreatorRailTone.warning
-              : _CreatorRailTone.error;
+          final tone = isFailed && !missingMaterial
+              ? _CreatorRailTone.error
+              : _CreatorRailTone.warning;
           final colors = _creatorStatusColors(tone);
           final title = missingMaterial
               ? '待补充素材'
@@ -3712,8 +3882,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                             style: roundtableTextControlStyle.copyWith(
                               minimumSize:
                                   const WidgetStatePropertyAll(Size(0, 26)),
-                              padding: const WidgetStatePropertyAll(
-                                  EdgeInsets.zero),
+                              padding:
+                                  const WidgetStatePropertyAll(EdgeInsets.zero),
                             ),
                             onPressed: () =>
                                 _showCreatorModelResponse(responseDetails),
@@ -3723,7 +3893,12 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                     ],
                   ),
                 ),
-                if (!missingMaterial || canPrepare) ...[
+                if (_isDistillModelSetupError(_expertMessages[id] ?? baseError))
+                  TextButton(
+                      onPressed: _openDistillSettings,
+                      child: const Text('去配置')),
+                if (pendingImport == null &&
+                    (!missingMaterial || canPrepare)) ...[
                   const SizedBox(width: 12),
                   TextButton(
                     style: tonedActionButton(tone),
@@ -3736,16 +3911,13 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                                     ? task['source_snapshot'] as String
                                     : null,
                                 retry: task)
-                            : () => _distillCreator(
-                                  store,
-                                  creator,
-                                  works,
-                                  model,
-                                  retry: model == null ||
-                                          _matchesModelSnapshot(task, model)
-                                      ? task
-                                      : null,
-                                ),
+                            : () {
+                                _openCreatorWorks(creator, showLogs: true);
+                                unawaited(_distillCreator(
+                                  store, creator, works, model,
+                                  retry: task, resumeWithDefault: true,
+                                ));
+                              },
                     child: Text(synced ? '重试知识更新' : '继续蒸馏'),
                   ),
                 ],
@@ -3797,8 +3969,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                   onPressed: busy
                       ? null
                       : model == null
-                          ? () => context.go(
-                              '${RoutePaths.modelService}?scope=roundtable')
+                          ? () => context
+                              .go('${RoutePaths.modelService}?scope=roundtable')
                           : canPrepare
                               ? () => _prepareAndDistillCreator(
                                     store,
@@ -3876,9 +4048,22 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         _importingSubtitles) {
       return;
     }
+    _openCreatorWorks(creator, showLogs: true);
     final works = await store.creatorWorks(id);
     final published = await store.latestCreatorExpert(id);
     if (!mounted) return;
+    if (task == null &&
+        published == null &&
+        creator['channel'] == 'douyin' &&
+        creator['source_account_id'] is String &&
+        works.any((work) =>
+            work['source_work_id'] is String &&
+            (work['transcript'] as String? ?? '').trim().isEmpty &&
+            !_hasImportedArticle(work))) {
+      _openCreatorImport(store, creator['source_account_id'] as String, model,
+          creator: creator, restoreStoredWorks: true);
+      return;
+    }
     final pendingMedia = <String>{};
     for (final work in works) {
       if (work['source_work_id'] case final String sourceId) {
@@ -3899,9 +4084,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     final evidence = creatorEvidence(works);
     final sameUnfinishedEvidence = task != null &&
         !creatorEvidenceHasChanged(evidence, task['source_snapshot'] as String);
-    final hasCheckpoint = task != null &&
-        _hasDistillCheckpoint(task) &&
-        (model == null || _matchesModelSnapshot(task, model));
+    final hasCheckpoint = task != null && _hasDistillCheckpoint(task);
     if (published == null &&
         pendingMedia.isNotEmpty &&
         model != null &&
@@ -3922,9 +4105,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       creator,
       works,
       model,
-      retry: task != null && (model == null || _matchesModelSnapshot(task, model))
-          ? task
-          : null,
+      retry: task,
+      resumeWithDefault: task != null,
     );
   }
 
@@ -3946,8 +4128,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     }
     final transcriber = CreatorMediaTranscriber();
     final cancel = CancelToken();
+    final activity = _CreatorMediaActivity()..archiveDone = true;
     setState(() {
       _mediaJobs[id] = cancel;
+      _mediaActivity[id] = activity;
       _mediaMessages[id] = '正在补齐作品逐字稿…';
       _expertMessages[id] = '正在补齐作品逐字稿…';
       _syncLogsOpen.remove('closed:$id');
@@ -3956,19 +4140,36 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     unawaited(cancel.whenCancel.then((_) => transcriber.dispose()));
     try {
       final (:activeRoot, :fallbackRoots) = await _mediaStorageDirectories();
+      final pending = await transcriber.pendingWorkIds(
+          store: store, creatorId: id, workIds: workIds,
+          root: activeRoot, fallbackRoots: fallbackRoots);
       if (!mounted || cancel.isCancelled) return;
+      var savedCount = 0;
+      void updateProgress() {
+        if (!mounted || cancel.isCancelled || pending.isEmpty) return;
+        setState(() {
+          activity.transcription = '逐字稿提取 $savedCount / ${pending.length} 条';
+          activity.transcriptionProgress = savedCount / pending.length;
+        });
+      }
+      updateProgress();
       final report = await transcriber.transcribeArchivedWorks(
         store: store,
         creatorId: id,
         workIds: workIds,
         root: activeRoot,
         fallbackRoots: fallbackRoots,
+        onWorkFinished: (_, saved) {
+          if (!saved) return;
+          savedCount++;
+          _refreshTranscribedWorks(store, id);
+          updateProgress();
+        },
         progress: (message) {
           if (mounted && !cancel.isCancelled) {
             setState(() {
               _mediaMessages[id] = message;
               _expertMessages[id] = message;
-              _appendCreatorSyncLog(id, '转写', message);
             });
           }
         },
@@ -3979,7 +4180,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       setState(() {
         if (report.saved > 0) {
           final summary = '已生成 ${report.saved} 份逐字稿。'
-              '${report.failed > 0 ? ' 还有 ${report.failed} 条作品转写未完成。' : ''}';
+              '${report.failed > 0 ? ' 转写失败 ${report.failed} 条。' : ''}';
           _mediaMessages[id] = summary;
           _appendCreatorSyncLog(
             id,
@@ -3997,8 +4198,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           !creatorEvidenceHasChanged(evidence, priorEvidence);
       if (evidence.isEmpty || (evidenceUnchanged && retry == null)) {
         setState(() {
-          final summary =
-              report.failureReason ?? '暂未取得新内容，可检查原片或补充字幕后再试。';
+          final summary = report.failureReason ?? '暂未取得新内容，可检查原片或补充字幕后再试。';
           _expertMessages[id] = summary;
           _appendCreatorSyncLog(
             id,
@@ -4014,16 +4214,19 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         return;
       }
       if (identical(_mediaJobs[id], cancel)) {
-        setState(() => _mediaJobs.remove(id));
+        setState(() {
+          _mediaJobs.remove(id);
+          _mediaActivity.remove(id);
+        });
       }
-      final resumePrevious =
-          retry != null && evidenceUnchanged && _matchesModelSnapshot(retry, model);
+      final resumePrevious = retry != null && evidenceUnchanged;
       await _distillCreator(
         store,
         creator,
         resumePrevious ? const [] : works,
         model,
         retry: resumePrevious ? retry : null,
+        resumeWithDefault: resumePrevious,
       );
     } catch (_) {
       if (mounted && !cancel.isCancelled) {
@@ -4041,7 +4244,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     } finally {
       transcriber.dispose();
       if (mounted && identical(_mediaJobs[id], cancel)) {
-        setState(() => _mediaJobs.remove(id));
+        setState(() {
+          _mediaJobs.remove(id);
+          _mediaActivity.remove(id);
+        });
       }
     }
   }
@@ -4204,15 +4410,21 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
 
   Future<bool> _distillCreator(LocalWorkspaceStore store, LocalRow creator,
       List<LocalRow> works, String? selectedModel,
-      {LocalRow? retry, ValueChanged<String>? onProgress}) async {
+      {LocalRow? retry,
+      ValueChanged<String>? onProgress,
+      void Function(String summary, bool saved)? onPaused,
+      CancelToken? cancellation,
+      bool requireComplete = false,
+      bool resumeWithDefault = false}) async {
     final id = creator['id'] as String;
     if (_expertCancels.containsKey(id)) return false;
-    final cancel = CancelToken();
-    void reportDistill(String message) {
+    final cancel = cancellation ?? CancelToken();
+    void reportDistill(String message, {bool log = true, double? progress}) {
       if (!mounted) return;
       setState(() {
         _expertMessages[id] = message;
-        _appendCreatorSyncLog(id, '蒸馏', message);
+        if (progress != null) _expertProgress[id] = progress;
+        if (log) _appendCreatorSyncLog(id, '蒸馏', message, allowDuringSync: true);
       });
       onProgress?.call(message);
     }
@@ -4226,6 +4438,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     });
     onProgress?.call('正在准备作品…');
     String? jobId;
+    var resolvingModel = false;
+    String? resumeCounts;
+    var pauseSummary = '准备蒸馏';
     try {
       if (retry?['status'] == 'queued') {
         final queuedJob = retry!['id'] as String;
@@ -4234,7 +4449,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       }
       final checkpoint = retry == null
           ? <String, dynamic>{}
-          : jsonDecode(retry['result_payload'] as String)
+          : jsonDecode(retry['result_payload'] as String? ?? '{}')
               as Map<String, dynamic>;
       final evidence = retry == null
           ? creatorEvidence(works)
@@ -4244,15 +4459,65 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       if (evidence.isEmpty) {
         throw const CreatorWorkflowException('没有可引用的内容，请先添加逐字稿或识别图片文字。');
       }
-      final originalModel = retry == null
-          ? null
-          : jsonDecode(retry['model_snapshot'] as String)
-              as Map<String, dynamic>;
-      final selection = originalModel == null
-          ? selectedModel
-          : jsonEncode(
-              [originalModel['provider_id'], originalModel['model_id']]);
+      final originalModel = switch (retry?['model_snapshot']) {
+        final String snapshot => jsonDecode(snapshot) as Map<String, dynamic>,
+        _ => null,
+      };
+      final selection = resumeWithDefault
+          ? _currentDistillModel(selectedModel)
+          : originalModel == null
+              ? selectedModel
+              : jsonEncode(
+                  [originalModel['provider_id'], originalModel['model_id']]);
+      final offset = checkpoint['evidence_offset'] as int? ?? 0;
+      final completedGroups =
+          (checkpoint['completed_groups'] as List? ?? const [])
+              .whereType<int>()
+              .toSet();
+      final progress =
+          creatorDistillProgress(evidence, offset, completedGroups);
+      final restored = progress.completed.length;
+      pauseSummary = '蒸馏 $restored / ${progress.total} 批';
+      final remaining = progress.total - restored;
+      String modelName(Map model) =>
+          (model['model_name'] ?? model['model_id']) as String;
+      void logResume(String tag, String message,
+          {CreatorSyncLogState state = CreatorSyncLogState.done}) {
+        if (!mounted) return;
+        setState(() => _appendCreatorSyncLog(id, tag, message,
+            state: state, allowDuringSync: true));
+        onProgress?.call(message);
+      }
+
+      if (retry != null && retry['status'] != 'queued') {
+        resumeCounts = '$restored / ${progress.total} 批';
+        logResume('恢复', '蒸馏已完成 $resumeCounts，剩余 $remaining 批。');
+      }
+      resolvingModel = true;
       final model = await _resolveRoundtableModel(selection, cancel);
+      resolvingModel = false;
+      final batchModels = <String, Map<String, Object?>>{
+        for (final entry
+            in (checkpoint['batch_models'] as Map? ?? const {}).entries)
+          entry.key as String: Map<String, Object?>.from(entry.value as Map),
+        if (originalModel != null)
+          for (final group in progress.completed)
+            if (!(checkpoint['batch_models'] as Map? ?? const {})
+                .containsKey('$group'))
+              '$group': Map<String, Object?>.from(originalModel),
+      };
+      if (resumeWithDefault) {
+        final name = modelName(model.snapshot);
+        final changed = originalModel != null &&
+            (originalModel['model_id'] != model.snapshot['model_id'] ||
+                originalModel['provider_id'] != model.snapshot['provider_id']);
+        final message = remaining == 0
+            ? '蒸馏批次已全部保存，使用 $name 完成发布。'
+            : changed
+                ? '默认模型已从 ${modelName(originalModel)} 改为 $name。'
+                : '继续使用 $name 蒸馏。';
+        logResume('模型', message);
+      }
       if (cancel.isCancelled) {
         throw const CreatorWorkflowException('专家生成已中断。');
       }
@@ -4280,34 +4545,63 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             creatorIdentity: identity);
       } else if (jobId == null) {
         final existing = retry['id'] as String;
-        await store.resumeCreatorExpertJob(existing);
+        if (resumeWithDefault && originalModel != null) {
+          await store.resumeCreatorExpertWithModel(
+              existing, model.snapshot, batchModels);
+        } else {
+          await store.resumeCreatorExpertJob(existing);
+        }
         jobId = existing;
       }
       final activeJob = jobId;
+      var reported = restored;
+      reportDistill('蒸馏 $reported / ${progress.total} 批',
+          log: false, progress: reported / progress.total);
       final methods = await buildCreatorMethods(evidence, model.complete,
-          resumeOffset: checkpoint['evidence_offset'] as int? ?? 0,
+          resumeOffset: offset,
           resumeBatch: checkpoint['batch'] as int? ?? 0,
           acceptedMethods: (checkpoint['accepted_methods'] as List? ?? const [])
               .map((entry) => Map<String, Object>.from(entry as Map))
               .toList(),
-          completedGroups: (checkpoint['completed_groups'] as List? ?? const [])
-              .whereType<num>()
-              .map((entry) => entry.toInt())
-              .toSet(),
+          completedGroups: completedGroups,
+          requireComplete: requireComplete || resumeWithDefault,
           isCancelled: () => cancel.isCancelled,
-          onCheckpointProgress: (offset, batch, methods, completedGroups) =>
-              store.checkpointCreatorExpertJob(
-                activeJob,
-                offset,
-                batch,
-                methods,
-                completedGroups: completedGroups,
-              ),
-          onStage: reportDistill);
+          onCheckpointProgress: (offset, batch, methods, groups) async {
+            for (final group in groups) {
+              batchModels.putIfAbsent('$group', () => model.snapshot);
+            }
+            await store.checkpointCreatorExpertJob(
+                activeJob, offset, batch, methods,
+                completedGroups: groups, batchModels: batchModels);
+            if (batch > reported) {
+              reported = batch;
+              pauseSummary = '蒸馏 $batch / ${progress.total} 批';
+              if (!cancel.isCancelled) {
+                reportDistill(pauseSummary,
+                    log: false, progress: batch / progress.total);
+              }
+            }
+          });
       if (cancel.isCancelled) throw const CreatorWorkflowException('专家生成已中断。');
+      logResume('进度', '蒸馏已完成 $reported / ${progress.total} 批。');
       final previous = await store.latestCreatorExpert(id);
+      if (mounted && previous == null && reported == progress.total &&
+          !cancel.isCancelled) {
+        const readyMessage = '蒸馏已完成，可在会话中选择该博主提问。';
+        setState(() {
+          _seatExperts.remove((store, id));
+          _roundtableExpertRead = null;
+          final history = _runningSyncs[id]?.logs ?? _syncLogs[id];
+          if (!(history?.any((entry) => entry.text == readyMessage) ?? false)) {
+            _appendCreatorSyncLog(id, '问答', readyMessage,
+                state: CreatorSyncLogState.done, allowDuringSync: true);
+          }
+        });
+        _chatSession.expertsChanged.value++;
+      }
       final baseVersion = previous?['version'] as int? ?? 0;
-      final savedMethods = checkpoint['reconciled_base_version'] == baseVersion
+      final savedMethods = restored == progress.total &&
+              checkpoint['reconciled_base_version'] == baseVersion
           ? checkpoint['reconciled_methods'] as List?
           : null;
       final List<Map<String, Object>> merged;
@@ -4335,9 +4629,52 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       }
       if (cancel.isCancelled) throw const CreatorWorkflowException('专家生成已中断。');
       await _withTopicPublishLock(() async {
-        if (cancel.isCancelled) {
-          throw const CreatorWorkflowException('专家生成已中断。');
+        void checkGraphActive() {
+          if (cancel.isCancelled) {
+            throw const CreatorWorkflowException('专家生成已中断。');
+          }
         }
+
+        CreatorGraphCheckpoint graphCheckpoint({required bool topics}) {
+          final field = topics ? 'graph_topic_batches' : 'graph_precedence_batches';
+          return CreatorGraphCheckpoint(checkpoint[field], save: (key, result) {
+            checkGraphActive();
+            return store.checkpointCreatorGraphBatch(activeJob,
+                topics: topics, key: key, result: result);
+          });
+        }
+
+        final graphProgress = <String, String>{};
+        void recordGraphProgress(String label, int saved, int total) {
+          graphProgress[label] = '$label $saved / $total 批';
+          pauseSummary = '知识图谱 · ${graphProgress.values.join(' · ')}';
+        }
+
+        void reportGraphResume(String label, int saved, int total) {
+          if (total == 0) return;
+          recordGraphProgress(label, saved, total);
+          final progress = '知识图谱 · $label $saved / $total 批';
+          if (retry != null && retry['status'] != 'queued') {
+            logResume('恢复', '$progress，剩余 ${total - saved} 批。');
+          }
+          reportDistill(progress, log: false, progress: saved / total);
+        }
+
+        void reportGraphProgress(String label, int done, int total) {
+          recordGraphProgress(label, done, total);
+          final message = '知识图谱 · $label $done / $total 批';
+          reportDistill(message, log: false, progress: done / total);
+          if (done == total) logResume('图谱', '$message 已完成。');
+        }
+
+        Future<String> completeGraph(String prompt, Object payload) async {
+          checkGraphActive();
+          final response = await model.complete(prompt, payload);
+          checkGraphActive();
+          return response;
+        }
+
+        checkGraphActive();
         List<Map<String, Object>> topics;
         try {
           topics = await buildCreatorGraphTopics(
@@ -4345,15 +4682,18 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             evidence: evidence,
             published: await store.publishedCreatorExperts(),
             previous: previous,
-            complete: model.complete,
+            complete: completeGraph,
             preserveReconciledTopics: true,
-            onBatch: (current, total) {
-              if (!mounted) return;
-              if (current == 1) {
-                reportDistill('正在整理知识图谱主题，共 $total 个…');
+            checkpoint: graphCheckpoint(topics: true),
+            onResume: (saved, total) {
+              if (saved == 0 && total > 0 &&
+                  checkpoint['graph_topic_batches'] != null) {
+                logResume('图谱', '主题归类的输入已变化，重新核对本次主题归类。');
               }
-              reportDistill('正在整理知识图谱主题（第 $current/$total 个）…');
+              reportGraphResume('主题归类', saved, total);
             },
+            onBatchSaved: (done, total) =>
+                reportGraphProgress('主题归类', done, total),
           );
         } on CreatorWorkflowException catch (error) {
           if (cancel.isCancelled) rethrow;
@@ -4361,21 +4701,19 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               '[creator-roundtable] graph topics degraded to fallback: $error');
           topics = const [];
         }
-        if (cancel.isCancelled) {
-          throw const CreatorWorkflowException('专家生成已中断。');
-        }
+        checkGraphActive();
         List<Map<String, Object>> precedence;
         try {
           precedence = await buildCreatorGraphPrecedence(
             methods: merged,
             evidence: evidence,
             previous: previous,
-            complete: model.complete,
-            onBatch: (current, total) {
-              if (mounted) {
-                reportDistill('正在分析方法前置关系（第 $current / $total 批）…');
-              }
-            },
+            complete: completeGraph,
+            checkpoint: graphCheckpoint(topics: false),
+            onResume: (saved, total) =>
+                reportGraphResume('前置关系', saved, total),
+            onBatchSaved: (done, total) =>
+                reportGraphProgress('前置关系', done, total),
           );
         } on CreatorWorkflowException catch (error) {
           if (cancel.isCancelled) rethrow;
@@ -4383,9 +4721,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               '[creator-roundtable] graph precedence degraded to empty: $error');
           precedence = const [];
         }
-        if (cancel.isCancelled) {
-          throw const CreatorWorkflowException('专家生成已中断。');
-        }
+        checkGraphActive();
         if (mounted) {
           reportDistill('正在发布专家版本…');
         }
@@ -4403,8 +4739,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             previousVersion: previous?['version'] as int? ?? 0,
             previousMethods: previous == null
                 ? const []
-                : ((jsonDecode(previous['content'] as String)
-                        as Map)['methods'] as List)
+                : ((jsonDecode(previous['content'] as String) as Map)['methods']
+                        as List)
                     .whereType<Map<String, dynamic>>()
                     .toList(),
           ),
@@ -4413,9 +4749,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       });
       if (mounted) {
         final synced = request['trigger'] == 'work-sync';
-        final doneMessage = synced
+        final summary = synced
             ? '知识更新完成，已提炼 ${merged.length} 条方法观点。'
             : '蒸馏完成，已提炼 ${merged.length} 条方法观点。';
+        final doneMessage = '$summary 可在会话中选择该博主提问。';
         setState(() {
           _seatExperts.remove((store, id));
           _invalidateCreatorRailState(store, id);
@@ -4429,6 +4766,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             state: CreatorSyncLogState.done,
           );
         });
+        _chatSession.expertsChanged.value++;
         if (!_seatIds.contains(id)) {
           final providers = ref.read(modelProvidersProvider).value ??
               const <AiProviderConfig>[];
@@ -4461,28 +4799,52 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       }
       return true;
     } catch (error) {
-      final message = switch (error) {
-        CreatorWorkflowException() => error.message,
-        StateError() => error.message.toString(),
-        _ => '专家生成失败，请重试。',
-      };
+      final paused = cancel.isCancelled;
+      var savedPause = paused;
+      var message = paused
+          ? '已暂停 · $pauseSummary。'
+          : switch (error) {
+              CreatorWorkflowException() => error.message,
+              StateError() => error.message.toString(),
+              _ => '专家生成失败，请重试。',
+            };
       if (retry?['status'] == 'queued' && jobId == null) rethrow;
       if (jobId != null) {
-        if (error is CreatorResponseParseException) {
+        if (paused) {
+          try {
+            await store.pauseCreatorExpertJob(jobId, interrupted: !mounted);
+          } catch (_) {
+            savedPause = false;
+            message = '无法保存任务状态，请重新打开应用后继续。';
+          }
+        } else if (error is CreatorResponseParseException) {
           await store.failCreatorExpertResponse(jobId, message, error.details);
         } else {
           await store.failCreatorJob(jobId, message);
         }
       }
+      if (paused) onPaused?.call(pauseSummary, savedPause);
       if (mounted) {
         setState(() {
           _invalidateCreatorRailState(store, id);
           _expertMessages[id] = message;
+          if (paused && onPaused != null) return;
+          if (savedPause && !_syncLogsOpen.contains('closed:$id')) {
+            _syncLogsOpen.add(id);
+          }
           _appendCreatorSyncLog(
             id,
-            '失败',
-            message,
-            state: CreatorSyncLogState.error,
+            savedPause
+                ? '暂停'
+                : resolvingModel && resumeWithDefault
+                    ? '模型'
+                    : '失败',
+            !paused && resolvingModel && resumeWithDefault
+                ? '$message 已保留 $resumeCounts 的进度，配置后可继续。'
+                : message,
+            state: savedPause
+                ? CreatorSyncLogState.warning
+                : CreatorSyncLogState.error,
           );
         });
       }
@@ -4493,6 +4855,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           _invalidateCreatorRailState(store, id);
           if (identical(_expertCancels[id], cancel)) {
             _expertCancels.remove(id);
+            _expertProgress.remove(id);
           }
         });
         if (!_drainingExpertQueue) unawaited(_drainExpertQueue(store));
@@ -4629,13 +4992,22 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         date == null ? null : TimeOfDay.fromDateTime(date).format(context);
     final run = _runningSyncs[id];
     final mediaRunning = _mediaJobs.containsKey(id);
-    final distillRunning = _expertCancels.containsKey(id);
+    final distillCancel = _expertCancels[id];
+    final distillRunning = distillCancel != null;
     final backgroundImport = creator['channel'] == 'douyin'
         ? _backgroundImports[creator['source_account_id']]?.status
         : null;
 
-    Widget buildBar() {
-      final importRunning = backgroundImport?.value.stage.inProgress ?? false;
+    Widget buildBar(_CreatorRailJobs? jobs) {
+      final pendingImport = jobs?.pendingImport;
+      final pausedExpert = jobs?.task?['status'] == 'paused';
+      final liveImport = backgroundImport?.value;
+      final importPaused = liveImport?.stage == CreatorImportStage.paused;
+      final activity = _mediaActivity[id];
+      final importRunning = liveImport?.stage.inProgress ?? false;
+      final pendingStage =
+          pendingImport == null ? null : _importStage(pendingImport['stage']);
+      final importRun = _backgroundImports[creator['source_account_id']];
       final importFailed =
           backgroundImport?.value.stage == CreatorImportStage.failed;
       final importMissingMaterial = importFailed &&
@@ -4644,20 +5016,33 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       final syncCardImportFailed = importFailed && !importMissingMaterial;
       final portraitRunning = _pendingSeatWrites.contains(id) ||
           (backgroundImport?.value.portrait?.state == CreatorTaskState.running);
-      final isProcessing = run != null ||
+      final isProcessing = (run != null && !run.finished) ||
           mediaRunning ||
           distillRunning ||
           importRunning ||
-          portraitRunning;
-      final message = run?.status ??
-          (mediaRunning ? (_mediaMessages[id] ?? _expertMessages[id]) : null) ??
+          (pendingImport == null && portraitRunning && !importPaused);
+      final pendingError = pendingImport?['error'] as String?;
+      final pausing = liveImport?.stage == CreatorImportStage.pausing ||
+          distillCancel?.isCancelled == true;
+      final message = (pausing ? '正在暂停…' : null) ??
+          (activity?.archiveDone == true ? activity?.transcription : null) ??
+          activity?.archive ?? activity?.transcription ??
+          (importRunning ? liveImport?.message : null) ??
+          (pendingStage == null
+              ? null
+              : '${_importStatusLabel(pendingImport!)} · ${pendingStage.stepLabel}'
+                  '${pendingError == null || pendingError.isEmpty ? '' : ' · $pendingError'}') ??
           (distillRunning ? _expertMessages[id] : null) ??
+          run?.status ??
+          (mediaRunning ? (_mediaMessages[id] ?? _expertMessages[id]) : null) ??
           (importRunning ? backgroundImport?.value.message : null) ??
+          (importPaused ? '已暂停 · ${liveImport!.activeStage.stepLabel}' : null) ??
           (portraitRunning
               ? (backgroundImport?.value.portrait?.message ?? '正在后台生成圆桌形象…')
               : null) ??
           failure?.message ??
           (syncCardImportFailed ? backgroundImport?.value.message : null) ??
+          (pausedExpert ? '已暂停 · 蒸馏专家' : null) ??
           _syncMessages[id] ??
           (date == null ? '尚未同步' : '已同步作品');
       final action = failure == null
@@ -4665,26 +5050,33 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           : failure.requiresLogin
               ? '重新授权'
               : '重试';
-      final visualStatus = isProcessing
-          ? CreatorSyncVisualStatus.running
-          : (failure != null || syncCardImportFailed)
-              ? CreatorSyncVisualStatus.failed
-              : date != null
-                  ? CreatorSyncVisualStatus.success
-                  : CreatorSyncVisualStatus.idle;
+      final visualStatus = switch ((isProcessing, pendingImport?['status'])) {
+        (true, _) => CreatorSyncVisualStatus.running,
+        (false, _) when importPaused => CreatorSyncVisualStatus.paused,
+        (false, 'paused' || 'interrupted') => CreatorSyncVisualStatus.paused,
+        (false, null) when pausedExpert => CreatorSyncVisualStatus.paused,
+        _ when pendingImport != null || failure != null || syncCardImportFailed =>
+          CreatorSyncVisualStatus.failed,
+        _ when date != null => CreatorSyncVisualStatus.success,
+        _ => CreatorSyncVisualStatus.idle,
+      };
       final subtitleParts = <String>[
-        if (run?.savedSummary case final summary?) summary,
-        if (date != null) '最近完成 ${date.month} 月 ${date.day} 日 $time',
-        if (_visibleMediaSummary(_mediaMessages[id]) case final media?
-            when media != message)
-          media,
+        if (activity == null) ...[
+          if (run?.savedSummary case final summary?) summary,
+          if (date != null) '最近完成 ${date.month} 月 ${date.day} 日 $time',
+          if (_visibleMediaSummary(_mediaMessages[id]) case final media?
+              when media != message) media,
+        ] else ...[
+          if (activity.transcription case final transcription?
+              when transcription != message) transcription,
+        ],
       ];
-      final subtitle = subtitleParts.isNotEmpty
+      final subtitle = activity != null || subtitleParts.isNotEmpty
           ? subtitleParts.join(' · ')
           : isProcessing
               ? '实时拉取并转写作品逐字稿'
               : '增量同步博主新发布作品，并自动整理逐字稿与知识图谱';
-      final logs = run != null
+      final history = run != null
           ? run.logs
           : (_syncLogs[id] ??
               (failure != null
@@ -4697,28 +5089,64 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                       ),
                     ]
                   : const <CreatorSyncLogEntry>[]));
+      final logs = history.where((entry) {
+        if (entry.state == CreatorSyncLogState.active) return false;
+        if (entry.tag == '归档') {
+          return !entry.text.startsWith('本轮新增归档 ');
+        }
+        if (entry.tag == '转写') return !entry.text.startsWith('本轮新增 ');
+        if (entry.tag == '进度' && entry.text.startsWith('本次已完成 ')) {
+          return false;
+        }
+        return true;
+      }).toList();
+      if (isProcessing) {
+        final parallelTranscription = activity != null &&
+                !activity.archiveDone && activity.archive == message
+            ? activity.transcription
+            : null;
+        final current = history.lastOrNull;
+        final tag = switch (liveImport?.activeStage) {
+          _ when pausing => '暂停',
+          _ when parallelTranscription != null => '进度',
+          _ when activity?.archive == message => '归档',
+          _ when activity?.transcription == message => '提取',
+          _ when message.startsWith('知识图谱') => '图谱',
+          _ when message == '正在发布专家版本…' => '发布',
+          _ when distillRunning => '蒸馏',
+          CreatorImportStage.downloading when importRunning => '归档',
+          CreatorImportStage.transcribing when importRunning => '提取',
+          CreatorImportStage.analyzing when importRunning => '蒸馏',
+          _ when mediaRunning => '提取',
+          _ when portraitRunning && !importRunning && run == null => '形象',
+          _ => '同步',
+        };
+        logs.add(CreatorSyncLogEntry(
+          time: current?.state == CreatorSyncLogState.active &&
+                  current?.text == message
+              ? current!.time
+              : _clockNow(),
+          tag: tag,
+          text: pausing
+              ? '正在保存断点…'
+              : parallelTranscription == null
+                  ? message
+                  : '$message · $parallelTranscription',
+          state: CreatorSyncLogState.active,
+        ));
+      }
       final logsOpen = isProcessing
           ? !_syncLogsOpen.contains('closed:$id')
           : _syncLogsOpen.contains(id);
       double? processingProgress() {
+        if (activity != null) return activity.progress;
+        if (distillRunning) return _expertProgress[id] ?? 0.0;
         if (run != null) {
           return run.saving
               ? 0.88
               : (0.18 + run.pages * 0.14).clamp(0.18, 0.82);
         }
-        if (mediaRunning) {
-          final match = RegExp(r'第\s*(\d+)\s*/\s*(\d+)\s*条')
-              .firstMatch(_mediaMessages[id] ?? '');
-          if (match != null) {
-            final current = int.tryParse(match.group(1)!) ?? 0;
-            final total = int.tryParse(match.group(2)!) ?? 0;
-            if (total > 0) {
-              return (0.12 + (current / total) * 0.78).clamp(0.12, 0.90);
-            }
-          }
-          return 0.65;
-        }
-        if (distillRunning) return 0.92;
+        if (mediaRunning) return 0.65;
         if (importRunning) return 0.35;
         if (portraitRunning) return 0.45;
         return null;
@@ -4736,8 +5164,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         statusLabel: message,
         subtitle: subtitle,
         actionKey: const ValueKey('roundtable-sync-action'),
-        actionLabel:
-            run == null ? action : (stoppingSync ? '正在停止…' : '停止同步'),
+        actionLabel: importRunning || distillRunning
+            ? (pausing ? '正在暂停…' : '暂停')
+            : pendingStage?.resumeLabel ??
+                (run == null ? action : (stoppingSync ? '正在停止…' : '停止同步')),
         progress: processingProgress(),
         logs: logs,
         logsOpen: logsOpen,
@@ -4753,16 +5183,40 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                     _syncLogsOpen.add(id);
                   }
                 }),
-        onAction: run != null
-            ? (canStopSync ? () => run.cancel() : null)
-            : (open ||
-                    _mediaJobs.containsKey(id) ||
-                    creator['channel'] != 'douyin'
-                ? null
-                : () => _syncCreator(creator, store, model)),
-        footer: creator['channel'] == 'douyin'
-            ? _syncKnowledgeActions(store, creator, works, model)
-            : null,
+        onAction: importRunning || distillRunning
+            ? (pausing ? null : () {
+                if (importRunning) {
+                  importRun?.pause();
+                } else if (distillCancel != null) {
+                  setState(() => distillCancel.cancel());
+                }
+              })
+            : pendingImport != null
+                ? () => _openCreatorImport(
+                    store, creator['source_account_id'] as String, model,
+                    creator: creator, pending: pendingImport)
+                : run != null
+                    ? (canStopSync ? () => run.cancel() : null)
+                    : (open ||
+                            _mediaJobs.containsKey(id) ||
+                            creator['channel'] != 'douyin'
+                        ? null
+                        : () => _syncCreator(creator, store, model)),
+        footer: liveImport?.needsModel == true ||
+                (pendingImport != null &&
+                    _isDistillModelSetupError(
+                        '${pendingImport['error'] ?? ''}'))
+            ? Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                    onPressed: _openDistillSettings, child: const Text('去配置')))
+            : creator['channel'] == 'douyin' &&
+                    !importRunning &&
+                    (pendingImport == null ||
+                        pendingImport['stage'] == 'analyzing')
+                ? _syncKnowledgeActions(store, creator, works, model,
+                    pendingImport: pendingImport)
+                : null,
       );
     }
 
@@ -4770,12 +5224,15 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       if (run != null) run,
       if (backgroundImport != null) backgroundImport,
     ];
-    if (listenables.isEmpty) return buildBar();
-    return ListenableBuilder(
-      listenable: listenables.length == 1
-          ? listenables.single
-          : Listenable.merge(listenables),
-      builder: (_, __) => buildBar(),
+    return FutureBuilder<_CreatorRailJobs>(
+      future: _readCreatorRailJobs(store, id),
+      builder: (context, snapshot) {
+        if (listenables.isEmpty) return buildBar(snapshot.data);
+        return ListenableBuilder(
+          listenable: Listenable.merge(listenables),
+          builder: (_, __) => buildBar(snapshot.data),
+        );
+      },
     );
   }
 
@@ -4995,7 +5452,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       });
       run.savedSummary = message;
       await _updateSyncedKnowledge(
-          creator, store, model, syncedWorks.values.toList(), run);
+          creator, store, model, syncedWorks.values.toList(), run,
+          resuming: resume);
       if (mounted) run.finish(_expertMessages[id] ?? '同步处理完成。');
     } catch (error) {
       var message = run.cancelled
@@ -5038,7 +5496,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       LocalWorkspaceStore store,
       String? model,
       List<Map<String, dynamic>> synced,
-      _CreatorSyncRun run) async {
+      _CreatorSyncRun run, {required bool resuming}) async {
     final id = creator['id'] as String;
     final request = _syncKnowledgeRequests[id] = Object();
     bool active() => mounted && identical(_syncKnowledgeRequests[id], request);
@@ -5048,7 +5506,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         setState(() => _expertMessages[id] = checking);
       }
       run.mediaSummary = await _archiveRemoteMedia(store, id, synced,
-          transcribeAllArchived: true, onProgress: run.update);
+          transcribeAllArchived: true, resuming: resuming);
       if (!active()) return;
       run.update(checking);
       final works = await store.creatorWorks(id);
@@ -5077,12 +5535,13 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               });
           return;
         }
-        if ((status == 'failed' || status == 'interrupted') &&
-            _matchesModelSnapshot(pending, model)) {
+        if (_canResumeDistill(pending)) {
           if (!_expertCancels.containsKey(id)) {
             run.update('检测到上次蒸馏断点，正在继续蒸馏…');
             await _distillCreator(store, creator, const [], model,
-                retry: pending, onProgress: run.update);
+                retry: pending,
+                onProgress: run.update,
+                resumeWithDefault: true);
             return;
           }
           setState(() => _expertMessages[id] = '已有未完成的知识任务，可直接重试。');
@@ -5126,50 +5585,120 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   Future<String?> _archiveRemoteMedia(
       LocalWorkspaceStore store, String id, List<Map<String, dynamic>> works,
       {bool transcribeAllArchived = false,
+      Set<String>? workIds,
+      CancelToken? cancellation,
+      Future<void> Function()? onDownloadsComplete,
+      bool requireMedia = false,
+      bool resuming = false,
+      int archivedWorks = 0,
+      ValueChanged<String?>? onPaused,
+      Future<Map<String, dynamic>> Function(String workId, ValueChanged<String> onStatus)? resolveWork,
       ValueChanged<String>? onTranscribing,
       ValueChanged<String>? onProgress}) async {
     final hasRemoteMedia = works.any((work) =>
         work.containsKey('media_url') ||
+        work['restore_media'] == true ||
         work.containsKey('subtitle_url') ||
         (work['images'] as List?)?.isNotEmpty == true);
     if (!hasRemoteMedia && !transcribeAllArchived) {
+      await onDownloadsComplete?.call();
       return null;
     }
     _mediaJobs[id]?.cancel();
-    final cancel = _mediaJobs[id] = CancelToken();
+    final cancel = _mediaJobs[id] = cancellation ?? CancelToken();
     _syncLogsOpen.remove('closed:$id');
-    void mediaProgress(String message) {
+    final sync = _runningSyncs[id];
+    final activity = _mediaActivity[id] = _CreatorMediaActivity(
+      archive: hasRemoteMedia ? '正在下载作品媒体…' : null,
+    )
+      ..archiveTotal = hasRemoteMedia ? 0 : archivedWorks
+      ..archiveProcessed = archivedWorks;
+    void publishProgress(String tag, String message,
+        {CreatorSyncLogState state = CreatorSyncLogState.active}) {
       if (!mounted || cancel.isCancelled) return;
-      final tag =
-          message.contains('转写') || message.contains('逐字稿') ? '转写' : '归档';
-      setState(() {
-        _mediaMessages[id] = message;
-        _appendCreatorSyncLog(id, tag, message);
-      });
-      onProgress?.call(message);
+      setState(() => _appendCreatorSyncLog(id, tag, message,
+          state: state, allowDuringSync: true));
     }
 
-    if (hasRemoteMedia) mediaProgress('正在下载作品媒体…');
-    final archiver = CreatorRemoteMedia();
+    void reportArchive(String message) {
+      if (!mounted || cancel.isCancelled) return;
+      setState(() => activity.archive = message);
+      sync?.refreshMediaProgress();
+      onProgress?.call(message);
+    }
+    if (sync != null) sync.mediaActivity = activity;
+    final archiver = ref.read(creatorRemoteMediaProvider)();
     final transcriber = CreatorMediaTranscriber();
     unawaited(cancel.whenCancel.then((_) => transcriber.dispose()));
+    var transcribeChain = Future<void>.value();
     try {
       final (:activeRoot, :fallbackRoots) = await _mediaStorageDirectories();
       String? downloadFailure;
-      var transcribedSaved = 0;
-      var transcribedFailed = 0;
-      var transcribedProcessed = 0;
+      final transcription = CreatorTranscriptionProgress();
       String? transcribeFailureReason;
+      final scopedIds = workIds ??
+          (transcribeAllArchived ? null : works.map((work) => work['id']).toSet());
+      final videos = (await store.creatorWorks(id)).where((work) {
+        if (scopedIds != null && !scopedIds.contains(work['source_work_id'])) {
+          return false;
+        }
+        final metadata = _creatorWorkMetadata(work);
+        return (metadata['images'] as List? ?? const []).isEmpty &&
+            (metadata['article_body'] as String? ?? '').trim().isEmpty;
+      }).toList();
+      var savedTranscripts = videos.where((work) =>
+          (work['transcript'] as String? ?? '').trim().isNotEmpty).length;
       final queuedTranscribeIds = <String>{};
-      var transcribeChain = Future<void>.value();
+      if (resuming) {
+        if (videos.isNotEmpty) {
+          final message = '逐字稿提取 $savedTranscripts / ${videos.length} 条，剩余 ${videos.length - savedTranscripts} 条。';
+          activity.restored = message;
+          publishProgress('恢复', message, state: CreatorSyncLogState.done);
+        }
+        if (!hasRemoteMedia) {
+          publishProgress('恢复', '下载归档 $archivedWorks / $archivedWorks 条，剩余 0 条。',
+              state: CreatorSyncLogState.done);
+        }
+      }
 
-      void reportTranscribeProgress(String message, {bool pipelined = false}) {
-        if (!mounted || cancel.isCancelled) return;
-        final text = pipelined && message.startsWith('正在转写第 ')
-            ? '正在转写第 ${transcribedProcessed + 1}/${queuedTranscribeIds.length} 个视频…'
-            : message;
-        mediaProgress(text);
-        onTranscribing?.call(text);
+      if (activity.archive case final message?) reportArchive(message);
+
+      void reportTranscription(String message) {
+        if (message == activity.transcription || !mounted || cancel.isCancelled) {
+          return;
+        }
+        setState(() => activity.transcription = message);
+        sync?.refreshMediaProgress();
+        onTranscribing?.call(message);
+      }
+
+      void reportTranscriptionCount() {
+        if (videos.isEmpty) return;
+        activity.transcriptionCount = '逐字稿提取 $savedTranscripts / ${videos.length} 条';
+        activity.transcriptionProgress = savedTranscripts / videos.length;
+        final failed = transcription.failed;
+        final warning = failed == 0 ? '' : '，$failed 条失败';
+        reportTranscription('${activity.transcriptionCount}$warning');
+      }
+      reportTranscriptionCount();
+
+      void onTranscriptionStarted(String sourceId) {
+        transcription.start(sourceId);
+        reportTranscriptionCount();
+      }
+
+      void onTranscriptionFinished(String sourceId, bool saved) {
+        final previous = transcription.saved;
+        transcription.finish(sourceId, saved);
+        savedTranscripts += transcription.saved - previous;
+        if (saved) _refreshTranscribedWorks(store, id);
+        reportTranscriptionCount();
+      }
+
+      void reportRuntimeProgress(String message) {
+        if (!message.startsWith('正在转写第 ') && videos.isNotEmpty) {
+          reportTranscription('逐字稿提取 $savedTranscripts / ${videos.length} 条 · $message');
+        }
       }
 
       void enqueueTranscribe(String sourceWorkId) {
@@ -5184,12 +5713,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             workIds: {sourceWorkId},
             root: activeRoot,
             fallbackRoots: fallbackRoots,
-            progress: (message) =>
-                reportTranscribeProgress(message, pipelined: true),
+            progress: reportRuntimeProgress,
+            onWorkStarted: onTranscriptionStarted,
+            onWorkFinished: onTranscriptionFinished,
           );
-          transcribedProcessed++;
-          transcribedSaved += part.saved;
-          transcribedFailed += part.failed;
           transcribeFailureReason ??= part.failureReason;
         });
       }
@@ -5202,9 +5729,37 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               root: activeRoot,
               fallbackRoots: fallbackRoots,
               onVideoFailure: (reason) => downloadFailure ??= reason,
-              onWork: (current, total) =>
-                  mediaProgress('正在处理第 $current / $total 条作品的媒体和字幕…'),
+              onWork: (current, total) {
+                if (resuming && current == 1) {
+                  publishProgress(
+                    '恢复',
+                    '下载归档 $archivedWorks / ${archivedWorks + total} 条，剩余 $total 条。',
+                    state: CreatorSyncLogState.done,
+                  );
+                }
+                activity.archiveTotal = archivedWorks + total;
+                reportArchive(activity.archiveCount);
+              },
+              onWorkProcessed: (processed) {
+                activity.archiveProcessed = archivedWorks + processed;
+                reportArchive(activity.archiveCount);
+              },
+              resolveWork: resolveWork == null ? null : (workId) async {
+                final label = activity.archive!;
+                void reportRead(String message) {
+                  final text = '$label · $message';
+                  if (activity.archive != text) reportArchive(text);
+                }
+                final result = await resolveWork(workId, reportRead);
+                reportArchive(label);
+                return result;
+              },
               onVideoReady: enqueueTranscribe,
+              onTranscriptSaved: () {
+                savedTranscripts++;
+                _refreshTranscribedWorks(store, id);
+                reportTranscriptionCount();
+              },
               interWorkDelay: ref.read(creatorDouyinMediaPauseProvider),
               cancel: cancel,
             )
@@ -5216,31 +5771,43 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               images: 0,
               failedImages: 0,
             );
-      await transcribeChain;
+      if (mounted && !cancel.isCancelled) {
+        setState(activity.finishArchiving);
+        sync?.refreshMediaProgress();
+      }
+      try {
+        if (mounted && !cancel.isCancelled) {
+          if (report.failed == 0 && report.failedImages == 0) {
+            await onDownloadsComplete?.call();
+          }
+          reportTranscriptionCount();
+        }
+      } finally {
+        await transcribeChain;
+      }
       if (!mounted || cancel.isCancelled) return null;
+      if (requireMedia && (report.failed > 0 || report.failedImages > 0)) {
+        throw CreatorWorkflowException(
+            downloadFailure ?? '部分作品媒体未下载成功，继续时会重试。');
+      }
       if (transcribeAllArchived || !hasRemoteMedia) {
         final remaining = await transcriber.transcribeArchivedWorks(
           store: store,
           creatorId: id,
           workIds: transcribeAllArchived
-              ? null
+              ? workIds
               : {
                   for (final work in works)
                     if (work['media_url'] is String) work['id'] as String,
                 },
           root: activeRoot,
           fallbackRoots: fallbackRoots,
-          progress: reportTranscribeProgress,
+          progress: reportRuntimeProgress,
+          onWorkStarted: onTranscriptionStarted,
+          onWorkFinished: onTranscriptionFinished,
         );
-        transcribedSaved += remaining.saved;
-        transcribedFailed += remaining.failed;
         transcribeFailureReason ??= remaining.failureReason;
       }
-      final transcription = (
-        saved: transcribedSaved,
-        failed: transcribedFailed,
-        failureReason: transcribeFailureReason,
-      );
       if (!mounted || cancel.isCancelled) return null;
       final messages = [
         if (report.archived > 0) '已下载 ${report.archived} 个视频。',
@@ -5252,7 +5819,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         if (transcription.saved > 0) '已补充 ${transcription.saved} 份本机逐字稿。',
         if (transcription.failed > 0)
           '${transcription.failed} 条作品模型无法提取视频中的声音生成逐字稿，请手动补充逐字稿并蒸馏。',
-        if (transcription.failureReason case final String reason) reason,
+        if (transcription.failed > 0 && transcribeFailureReason != null)
+          transcribeFailureReason,
         if (report.images > 0) '已归档 ${report.images} 张图片。',
         if (report.failedImages > 0) '${report.failedImages} 张图片未归档，可再次同步。',
       ];
@@ -5264,6 +5832,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             '完成',
             '媒体与逐字稿核对完成。',
             state: CreatorSyncLogState.done,
+            allowDuringSync: true,
           );
         } else {
           final joined = messages.join(' ');
@@ -5273,6 +5842,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             '完成',
             joined,
             state: CreatorSyncLogState.done,
+            allowDuringSync: true,
           );
         }
         _revision++;
@@ -5280,6 +5850,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       return _mediaMessages[id];
     } catch (_) {
       if (!mounted || cancel.isCancelled) return null;
+      if (requireMedia) rethrow;
       const message = '媒体下载未完成，可再次同步。';
       setState(() {
         _mediaMessages[id] = message;
@@ -5288,14 +5859,19 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           '错误',
           message,
           state: CreatorSyncLogState.error,
+          allowDuringSync: true,
         );
       });
       return message;
     } finally {
       transcriber.dispose();
       archiver.close();
+      await transcribeChain.catchError((_) {});
+      if (cancel.isCancelled) onPaused?.call(activity.pauseSummary);
+      if (identical(sync?.mediaActivity, activity)) sync?.mediaActivity = null;
       if (identical(_mediaJobs[id], cancel)) {
         _mediaJobs.remove(id);
+        _mediaActivity.remove(id);
         if (mounted) setState(() {});
       }
     }
@@ -6418,17 +6994,20 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         identical(cached.creators, creators)) {
       return cached.rows;
     }
-    final rows = _publishedExperts(store, creators);
+    final rows = _readCreatorExperts(store, creators, forQuestions: true);
     _roundtableExpertRead = (store: store, creators: creators, rows: rows);
     return rows;
   }
 
-  Future<List<LocalRow>> _publishedExperts(
-      LocalWorkspaceStore store, List<LocalRow> creators) async {
+  Future<List<LocalRow>> _readCreatorExperts(
+      LocalWorkspaceStore store, List<LocalRow> creators,
+      {bool forQuestions = false}) async {
     final result = <LocalRow>[];
     for (final creator in creators) {
       final creatorId = creator['id'] as String;
-      final expert = await store.latestCreatorExpert(creatorId);
+      final expert = forQuestions
+          ? await creatorExpertForQuestions(store, creatorId)
+          : await store.latestCreatorExpert(creatorId);
       if (expert == null) continue;
       final rawEvidence = expert['evidence'] as String? ?? '[]';
       final evidence = evidenceNeedsTitleHydration(rawEvidence)
@@ -6460,7 +7039,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         cached.scopeKey == scopeKey) {
       return cached.rows;
     }
-    final rows = _publishedExperts(store, creators);
+    final rows = _readCreatorExperts(store, creators);
     _knowledgeExpertRead = (
       store: store,
       revision: _revision,
@@ -7344,6 +7923,134 @@ String _clockNow() {
   return '${two(now.hour)}:${two(now.minute)}:${two(now.second)}';
 }
 
+typedef _CreatorRailJobs = ({
+  LocalRow? expert,
+  LocalRow? task,
+  LocalRow? pendingSync,
+  LocalRow? pendingImport
+});
+
+String _importStatusLabel(LocalRow job) => switch (job['status']) {
+      'paused' => '已暂停',
+      'interrupted' => '已中断',
+      _ => '处理未完成',
+    };
+
+bool _isDistillModelSetupError(String message) =>
+    message.contains('所选模型已停用') ||
+    message.contains('启用可用模型') ||
+    message.contains('填写模型 API Key');
+
+CreatorImportStage _importStage(Object? stage) => switch (stage) {
+      'downloading' => CreatorImportStage.downloading,
+      'transcribing' => CreatorImportStage.transcribing,
+      'analyzing' => CreatorImportStage.analyzing,
+      _ => CreatorImportStage.saving,
+    };
+
+class _CreatorImportRun {
+  final status = ValueNotifier<CreatorImportStatus>((
+    stage: CreatorImportStage.saving,
+    activeStage: CreatorImportStage.saving,
+    started: const {CreatorImportStage.saving},
+    message: '',
+    creatorId: null,
+    workCount: null,
+    mediaSummary: null,
+    portrait: null,
+    canResume: false,
+    needsModel: false,
+  ));
+  CancelToken cancel = CancelToken();
+  Future<void> processing = Future<void>.value();
+  bool pauseRequested = false;
+  bool dialogOpen = false;
+
+  void reset(CreatorImportStage stage, String? id, bool resume) {
+    cancel = CancelToken();
+    pauseRequested = false;
+    status.value = (
+      stage: stage,
+      activeStage: stage,
+      started: {
+        for (final step in CreatorImportStage.values)
+          if (step.index <= stage.index) step
+      },
+      message: resume ? '正在读取已保存的进度…' : '正在保存选定范围内的作品…',
+      creatorId: id,
+      workCount: resume ? status.value.workCount : null,
+      mediaSummary: resume ? status.value.mediaSummary : null,
+      portrait: resume ? status.value.portrait : null,
+      canResume: false,
+      needsModel: false,
+    );
+  }
+
+  void pause() {
+    if (!status.value.stage.inProgress || pauseRequested) return;
+    pauseRequested = true;
+    update(CreatorImportStage.pausing, message: '正在暂停…');
+    cancel.cancel();
+  }
+
+  void update(CreatorImportStage stage,
+      {String? message,
+      String? creatorId,
+      int? workCount,
+      String? mediaSummary,
+      CreatorImportPortraitStatus? portrait,
+      bool? canResume,
+      bool? needsModel}) {
+    final previous = status.value;
+    final activeStage = stage.isStep ? stage : previous.activeStage;
+    status.value = (
+      stage: stage,
+      activeStage: activeStage,
+      started: {...previous.started, activeStage},
+      message: message ?? previous.message,
+      creatorId: creatorId ?? previous.creatorId,
+      workCount: workCount ?? previous.workCount,
+      mediaSummary: mediaSummary ?? previous.mediaSummary,
+      portrait: portrait ?? previous.portrait,
+      canResume: canResume ?? previous.canResume,
+      needsModel: needsModel ?? previous.needsModel,
+    );
+  }
+
+  void updatePortrait(CreatorTaskState state, String message) =>
+      update(status.value.stage, portrait: (state: state, message: message));
+}
+
+class _CreatorMediaActivity {
+  _CreatorMediaActivity({this.archive});
+
+  String? archive;
+  String? transcription;
+  String? transcriptionCount;
+  String? restored;
+  int archiveTotal = 0;
+  int archiveProcessed = 0;
+  bool archiveDone = false;
+  double? transcriptionProgress;
+
+  String get archiveCount => '下载归档 $archiveProcessed / $archiveTotal 条';
+  String? get pauseSummary {
+    final counts = [
+      if (!archiveDone && archiveTotal > 0) archiveCount,
+      if (transcriptionCount case final count?) count,
+    ];
+    return counts.isEmpty ? null : counts.join(' · ');
+  }
+  double get progress => archiveDone
+      ? transcriptionProgress ?? 0.0
+      : archiveTotal == 0 ? 0.0 : archiveProcessed / archiveTotal;
+
+  void finishArchiving() {
+    if (archive != null && archiveTotal > 0) archive = archiveCount;
+    archiveDone = true;
+  }
+}
+
 class _CreatorSyncRun extends ChangeNotifier {
   _CreatorSyncRun(this.adapter, {required this.latest}) {
     logs.add(CreatorSyncLogEntry(
@@ -7368,6 +8075,7 @@ class _CreatorSyncRun extends ChangeNotifier {
   int pages = 0;
   int works = 0;
   String? savedSummary, mediaSummary;
+  _CreatorMediaActivity? mediaActivity;
   final List<CreatorSyncLogEntry> logs = [];
 
   void _appendLog(String tag, String text, CreatorSyncLogState state) {
@@ -7393,6 +8101,8 @@ class _CreatorSyncRun extends ChangeNotifier {
     notifyListeners();
   }
 
+  void refreshMediaProgress() => notifyListeners();
+
   void recordCheckpoint(Map<String, Object?>? checkpoint) {
     pages = (checkpoint?['cursors'] as List?)?.length ?? 0;
     works = (checkpoint?['works'] as Map?)?.length ?? 0;
@@ -7409,7 +8119,7 @@ class _CreatorSyncRun extends ChangeNotifier {
   void update(String message) {
     status = message;
     final tag = message.contains('休眠') || message.contains('防风控')
-        ? '防风控'
+        ? '限速'
         : message.contains('保存') || message.contains('落库')
             ? '保存'
             : message.contains('转写') || message.contains('归档')
@@ -7711,9 +8421,10 @@ class _SyncCreatorDialogState extends ConsumerState<_SyncCreatorDialog> {
             : isDone
                 ? const Color(0xFF0E9F6E)
                 : RoundtablePalette.accent;
-        final progress = run.finished
-            ? 1.0
-            : (0.18 + run.pages * 0.14).clamp(0.18, 0.86).toDouble();
+        final activity = run.mediaActivity;
+        final progress = activity != null
+            ? activity.progress
+            : run.finished ? 1.0 : (0.18 + run.pages * 0.14).clamp(0.18, 0.86);
         return UiContentDialog(
           key: const ValueKey('roundtable-sync-progress'),
           size: UiDialogSize.compact,
@@ -7739,7 +8450,8 @@ class _SyncCreatorDialogState extends ConsumerState<_SyncCreatorDialog> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        run.status,
+                        (activity?.archiveDone == true ? activity?.transcription : null) ??
+                            activity?.archive ?? activity?.transcription ?? run.status,
                         style: TextStyle(
                           fontSize: 13.5,
                           fontWeight: FontWeight.w600,
@@ -7791,6 +8503,11 @@ class _SyncCreatorDialogState extends ConsumerState<_SyncCreatorDialog> {
                           fontFeatures: [FontFeature.tabularFigures()],
                         ),
                       ),
+                      if (activity?.transcription case final message?
+                          when activity?.archive != null) ...[
+                        const SizedBox(height: 4),
+                        Text(message),
+                      ],
                       if (run.savedSummary case final summary?) ...[
                         const SizedBox(height: 4),
                         Text(
@@ -8323,11 +9040,14 @@ class _AddDouyinCreatorDialogState
               .where((row) => '${row['source_account_id'] ?? ''}' == authorId)
               .firstOrNull;
           if (existingCreator != null && result['work'] == null) {
-            final pending = await store
-                .lastResumableCreatorSyncJob(existingCreator['id'] as String);
-            final checkpoint = pending != null && _syncLatest(pending) == null
-                ? _syncCheckpoint(pending)
-                : null;
+            final id = existingCreator['id'] as String;
+            final pendingImport = await store.lastResumableCreatorImport(id);
+            final pending = await store.lastResumableCreatorSyncJob(id);
+            final checkpoint = pendingImport != null
+                ? _syncCheckpoint(pendingImport)
+                : pending != null && _syncLatest(pending) == null
+                    ? _syncCheckpoint(pending)
+                    : null;
             if (checkpoint != null &&
                 checkpoint['author_id'] == authorId &&
                 checkpoint['next_cursor'] is int) {
@@ -9095,17 +9815,14 @@ class _AddDouyinCreatorDialogState
         ),
         const SizedBox(width: 10),
         Expanded(
-          child: Tooltip(
-            message: label,
-            child: Text(
-              label,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 13.5,
-                height: 1.4,
-                color: RoundtablePalette.ink,
-              ),
+          child: Text(
+            label,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 13.5,
+              height: 1.4,
+              color: RoundtablePalette.ink,
             ),
           ),
         ),

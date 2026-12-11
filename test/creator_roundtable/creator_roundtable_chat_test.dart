@@ -85,6 +85,16 @@ class _ChatStore extends Fake implements LocalWorkspaceStore {
   }
 }
 
+class _GraphPendingChatStore extends _ChatStore {
+  LocalRow? job;
+
+  @override
+  Future<LocalRow?> latestCreatorExpert(String creatorId) async => null;
+
+  @override
+  Future<LocalRow?> lastCreatorExpertJob(String creatorId) async => job;
+}
+
 class _HistoryStore extends Fake implements LocalWorkspaceStore {
   final conversations = <LocalRow>[
     {'id': 'c1', 'title': '最新对话'},
@@ -118,6 +128,60 @@ class _HistoryStore extends Fake implements LocalWorkspaceStore {
 }
 
 void main() {
+  testWidgets('已打开的会话可选择刚完成蒸馏且图谱仍在处理的博主', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1050, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final store = _GraphPendingChatStore();
+    final session = RoundtableChatSession()..selected = <String>{};
+    addTearDown(session.expertsChanged.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: CreatorRoundtableChat(
+          store: store,
+          session: session,
+          creators: const [{'id': 'expert', 'name': '预算博主'}],
+          resolveModel: (_) async => (
+            snapshot: {'model_id': 'test-model'},
+            complete: (_, __) async =>
+                '{"points":[{"text":"核实已有支出","evidence_ids":["source"]}]}',
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final choose = find.byKey(const ValueKey('roundtable-chat-experts'));
+    expect(find.text('请先完成博主蒸馏后再开始对话。'), findsOneWidget);
+    store.job = {
+      'status': 'running',
+      'source_snapshot': jsonEncode([
+        {'id': 'source', 'work_id': 'archived', 'text': '先核实支出'},
+      ]),
+      'result_payload': jsonEncode({
+        'completed_groups': [0],
+        'accepted_methods': [
+          {'problem': '核实支出', 'steps': [{'evidence_ids': ['source']}]},
+        ],
+      }),
+    };
+    session.expertsChanged.value++;
+    await tester.pumpAndSettle();
+    await tester.tap(choose);
+    await tester.pumpAndSettle();
+    final expert = find.widgetWithText(ListTile, '预算博主');
+    expect(expert, findsOneWidget);
+    await tester.tap(expert);
+    await tester.pumpAndSettle();
+    expect(session.selected, {'expert'});
+    await tester.tap(choose);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '验证预算');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(find.text('核实已有支出 [1]'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('放大对话的圆角外侧只显示场景和阴影', (tester) async {
     await tester.binding.setSurfaceSize(const Size(1000, 750));
     addTearDown(() => tester.binding.setSurfaceSize(null));

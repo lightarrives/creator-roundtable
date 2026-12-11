@@ -182,6 +182,83 @@ void main() {
     expect((await work())['source_version'], row['source_version']);
   });
 
+  test('恢复时先归档第一条再请求下一条地址，暂停后跳过已落盘的媒体', () async {
+    final store = await LocalWorkspaceStore.open(
+        factory: databaseFactoryFfi, path: inMemoryDatabasePath);
+    addTearDown(store.db.close);
+    final root = await Directory.systemTemp.createTemp('roundtable-resume-lazy-');
+    addTearDown(() => root.delete(recursive: true));
+    final adapter = _MediaAdapter();
+    final media = CreatorRemoteMedia(adapter: adapter);
+    addTearDown(media.close);
+    const first = '1234567890123456781';
+    const second = '1234567890123456782';
+    final (:creatorId, added: _) = await store.importCreatorWorks({'id': 'test'}, [
+      {'id': first, 'published_at': 2}, {'id': second, 'published_at': 1},
+    ]);
+    final events = <String>[];
+    final token = CancelToken();
+    Map<String, dynamic> resolved(String id) => {'id': id,
+      'media_url': 'https://v26.douyinvod.com/video$id'};
+    final firstRun = await media.archive(store: store, creatorId: creatorId,
+        works: [for (final id in [first, second]) {'id': id, 'restore_media': true}],
+        root: root, cancel: token,
+        resolveWork: (id) async { events.add('读$id'); return resolved(id); },
+        onVideoReady: (id) { events.add('已保存$id'); token.cancel(); });
+    expect(firstRun.archived, 1);
+    expect(events, ['读$first', '已保存$first']);
+    events.clear();
+    final secondRun = await media.archive(store: store, creatorId: creatorId,
+        works: [{'id': second, 'restore_media': true}], root: root, cancel: CancelToken(),
+        resolveWork: (id) async { events.add('读$id'); return resolved(id); },
+        onVideoReady: (id) => events.add('已保存$id'));
+    expect(secondRun.archived, 1);
+    expect(events, ['读$second', '已保存$second']);
+  });
+
+  test('下载期间暂停后，继续只下载尚未落盘的媒体', () async {
+    final store = await LocalWorkspaceStore.open(
+        factory: databaseFactoryFfi, path: inMemoryDatabasePath);
+    addTearDown(store.db.close);
+    final root =
+        await Directory.systemTemp.createTemp('roundtable-media-resume-');
+    addTearDown(() => root.delete(recursive: true));
+    final adapter = _MediaAdapter();
+    final archiver = CreatorRemoteMedia(adapter: adapter);
+    addTearDown(archiver.close);
+    final works = [
+      for (final number in [1, 2])
+        {
+          'id': '123456789012345678$number',
+          'title': '视频$number',
+          'media_url': 'https://v26.douyinvod.com/video$number'
+        },
+    ];
+    final (:creatorId, added: _) =
+        await store.importCreatorWorks({'id': 'test'}, works);
+    Future<CreatorMediaReport> archive(CancelToken cancel,
+            {void Function(String)? onReady}) =>
+        archiver.archive(
+            store: store,
+            creatorId: creatorId,
+            works: works,
+            root: root,
+            cancel: cancel,
+            onVideoReady: onReady);
+    final token = CancelToken();
+    expect((await archive(token, onReady: (_) => token.cancel())).archived, 1);
+    final first = adapter.requests.single.uri.path;
+    adapter.requests.clear();
+    expect((await archive(CancelToken())).archived, 1);
+    expect(adapter.requests.single.uri.path, isNot(first));
+    expect(
+        (await store.creatorWorks(creatorId)).where((row) =>
+            creatorArchivedMediaName(
+                jsonDecode(row['metadata'] as String) as Map) !=
+            null),
+        hasLength(2));
+  });
+
   test('视频归档成功后立即触发 onVideoReady，重复同步命中本地缓存也会触发', () async {
     final store = await LocalWorkspaceStore.open(
         factory: databaseFactoryFfi, path: inMemoryDatabasePath);
@@ -206,6 +283,7 @@ void main() {
     ];
     final archived = await store.importCreatorWorks({'id': 'test'}, works);
     final events = <String>[];
+    final processed = <int>[];
     final firstReport = await media.archive(
       store: store,
       creatorId: archived.creatorId,
@@ -215,8 +293,10 @@ void main() {
       cancel: CancelToken(),
       onWork: (current, _) => events.add('work:$current'),
       onVideoReady: (sourceWorkId) => events.add('ready:$sourceWorkId'),
+      onWorkProcessed: processed.add,
     );
     expect(firstReport.archived, 2);
+    expect(processed, [1, 2]);
     // 第一条视频下载完后应立刻触发 ready，而不是等第二条下载完才触发
     expect(events, hasLength(4));
     expect(events[0], 'work:1');
@@ -229,6 +309,7 @@ void main() {
     );
 
     final cachedReady = <String>[];
+    processed.clear();
     final secondReport = await media.archive(
       store: store,
       creatorId: archived.creatorId,
@@ -237,8 +318,10 @@ void main() {
       maxBytes: 64,
       cancel: CancelToken(),
       onVideoReady: cachedReady.add,
+      onWorkProcessed: processed.add,
     );
     expect(secondReport.archived, 0);
+    expect(processed, [1, 2]);
     expect(
       cachedReady.toSet(),
       {'1234567890123456781', '1234567890123456782'},

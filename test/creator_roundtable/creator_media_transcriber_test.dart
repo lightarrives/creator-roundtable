@@ -166,6 +166,75 @@ void main() {
           ? 'Set ROUNDTABLE_TEST_FFMPEG to enable native FFmpeg test'
           : false);
 
+  test('归档期间不显示转写总量，归档完成后固定总数并按视频统计重试', () {
+    final progress = CreatorTranscriptionProgress();
+    expect(progress.message, isNull);
+    progress.start('first');
+    expect(progress.message, '正在转写第 1 个视频，已保存 0 份逐字稿');
+    progress.finish('first', true);
+    progress.start('second');
+    expect(progress.message, '正在转写第 2 个视频，已保存 1 份逐字稿');
+    progress.finish('second', false);
+    progress.start('third');
+    progress.plan(['second', 'third', 'fourth']);
+    expect(progress.message, '正在转写 · 已处理 2 / 4 个视频，已保存 1 份逐字稿，1 个失败');
+    expect(progress.fractionCompleted, 0.5);
+    progress.finish('third', true);
+    progress.start('second');
+    progress.finish('second', true);
+    expect(progress.message, '转写 已处理 3 / 4 个视频，已保存 3 份逐字稿');
+    progress.start('fourth');
+    progress.finish('fourth', true);
+    expect(progress.message, '转写 已处理 4 / 4 个视频，已保存 4 份逐字稿');
+  });
+
+  test('待转写范围只包含有本地文件且尚无逐字稿的视频', () async {
+    final store = await LocalWorkspaceStore.open(
+        factory: databaseFactoryFfi, path: inMemoryDatabasePath);
+    addTearDown(store.db.close);
+    final root = await Directory.systemTemp
+        .createTemp('roundtable-transcription-count-');
+    addTearDown(() => root.delete(recursive: true));
+    final media = await Directory('${root.path}/media').create();
+    final ids = [for (var i = 1; i <= 4; i++) '123456789012345678$i'];
+    final creator = await store.importCreatorWorks({
+      'id': 'test'
+    }, [
+      for (final id in ids) {'id': id, 'title': '作品$id'},
+    ]);
+    final rows = {
+      for (final row in await store.creatorWorks(creator.creatorId))
+        row['source_work_id']: row
+    };
+    for (final (index, id) in ids.take(3).indexed) {
+      final row = rows[id]!;
+      final filename = '01010101-0101-0101-0101-01010101010$index.mp4';
+      if (index != 2) await File('${media.path}/$filename').create();
+      await store.saveCreatorMedia(
+          workId: row['id'] as String,
+          sourceVersion: row['source_version'] as int,
+          fileName: filename,
+          digest: id);
+    }
+    final completed = (await store.creatorWorks(creator.creatorId))
+        .singleWhere((row) => row['source_work_id'] == ids[1]);
+    await store.saveCreatorTranscript(
+        workId: completed['id'] as String,
+        sourceVersion: completed['source_version'] as int,
+        transcript: '已有平台字幕',
+        cues: const [],
+        source: 'platform_subtitle');
+    final transcriber = CreatorMediaTranscriber();
+    addTearDown(transcriber.dispose);
+    expect(
+        await transcriber.pendingWorkIds(
+            store: store,
+            creatorId: creator.creatorId,
+            root: root,
+            fallbackRoots: const []),
+        [ids.first]);
+  });
+
   test('formatBatchProgress 合并单条视频转写子步骤为一条，且不污染模型下载提示', () {
     expect(
       CreatorMediaTranscriber.formatBatchProgress(3, 18, '正在检查媒体中的字幕…'),
@@ -180,7 +249,8 @@ void main() {
       '正在转写第 3/18 个视频…',
     );
     expect(
-      CreatorMediaTranscriber.formatBatchProgress(3, 18, '正在下载本机多语种语音识别模型（51%）'),
+      CreatorMediaTranscriber.formatBatchProgress(
+          3, 18, '正在下载本机多语种语音识别模型（51%）'),
       '正在下载本机多语种语音识别模型（51%）',
     );
     expect(

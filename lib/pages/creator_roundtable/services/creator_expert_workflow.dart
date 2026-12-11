@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import '../../local_workspace/services/local_workspace_store.dart';
 import 'creator_subtitles.dart';
 
 typedef CreatorCompletion = Future<String> Function(
@@ -543,6 +544,74 @@ List<({int start, int end, List<Map<String, Object>> items})> _partitionEvidence
   return groups;
 }
 
+Set<int> _completedEvidenceGroups(
+  List<({int start, int end, List<Map<String, Object>> items})> groups,
+  int offset,
+  Set<int> explicitGroups,
+) =>
+    {
+      for (final index in explicitGroups)
+        if (index >= 0 && index < groups.length) index,
+      for (var index = 0; index < groups.length; index++)
+        if (groups[index].end <= offset) index,
+    };
+
+({int total, Set<int> completed}) creatorDistillProgress(
+  List<Map<String, Object>> evidence,
+  int offset,
+  Set<int> completedGroups,
+) {
+  final groups = _partitionEvidence(evidence);
+  return (
+    total: groups.length,
+    completed: _completedEvidenceGroups(groups, offset, completedGroups)
+  );
+}
+
+Future<LocalRow?> creatorExpertForQuestions(
+    LocalWorkspaceStore store, String creatorId) async {
+  final published = await store.latestCreatorExpert(creatorId);
+  if (published != null) return published;
+  final job = await store.lastCreatorExpertJob(creatorId);
+  if (job == null) return null;
+  if (job['status'] == 'complete') return store.latestCreatorExpert(creatorId);
+  if (!const {'running', 'paused', 'interrupted', 'failed'}
+      .contains(job['status'])) {
+    return null;
+  }
+  final source = job['source_snapshot'];
+  final result = job['result_payload'];
+  if (source is! String || result is! String) return null;
+  try {
+    final checkpoint = jsonDecode(result);
+    if (checkpoint is! Map) return null;
+    final methods = checkpoint['accepted_methods'];
+    if (methods is! List || methods.isEmpty) return null;
+    final rawEvidence = jsonDecode(source);
+    if (rawEvidence is! List || rawEvidence.isEmpty) return null;
+    final evidence = rawEvidence.map((entry) =>
+        Map<String, Object>.from(entry as Map)).toList();
+    final progress = creatorDistillProgress(
+      evidence,
+      checkpoint['evidence_offset'] as int? ?? 0,
+      (checkpoint['completed_groups'] as List? ?? const []).whereType<int>().toSet(),
+    );
+    if (progress.total == 0 || progress.completed.length != progress.total) {
+      return null;
+    }
+    return {
+      'id': creatorId,
+      'creator_id': creatorId,
+      'content': jsonEncode({'methods': methods}),
+      'evidence': source,
+    };
+  } on FormatException {
+    return null;
+  } on TypeError {
+    return null;
+  }
+}
+
 Future<List<Map<String, Object>>> buildCreatorMethods(
   List<Map<String, Object>> evidence,
   CreatorCompletion complete, {
@@ -552,6 +621,7 @@ Future<List<Map<String, Object>>> buildCreatorMethods(
   int resumeBatch = 0,
   List<Map<String, Object>> acceptedMethods = const [],
   Set<int> completedGroups = const {},
+  bool requireComplete = false,
   int concurrency = defaultDistillConcurrency,
   bool Function()? isCancelled,
   Future<void> Function(
@@ -577,22 +647,12 @@ Future<List<Map<String, Object>>> buildCreatorMethods(
   final evidenceIds = evidence.map((source) => source['id'] as String).toSet();
   final groups = _partitionEvidence(evidence);
   final total = groups.length;
-  final completed = <int>{
-    for (final index in completedGroups)
-      if (index >= 0 && index < total) index,
-  };
-  final restartExhaustedEmpty =
-      (resumeOffset >= evidence.length || completed.length >= total) &&
-          methods.isEmpty;
-  final startOffset = restartExhaustedEmpty ? 0 : resumeOffset;
-  if (restartExhaustedEmpty) {
-    completed.clear();
-  }
-  for (var i = 0; i < total; i++) {
-    if (groups[i].end <= startOffset) {
-      completed.add(i);
-    }
-  }
+  final restartEmptyLegacyJob = !requireComplete &&
+      methods.isEmpty &&
+      (resumeOffset >= evidence.length || completedGroups.length >= total);
+  final startOffset = restartEmptyLegacyJob ? 0 : resumeOffset;
+  final completed = _completedEvidenceGroups(
+      groups, startOffset, restartEmptyLegacyJob ? const {} : completedGroups);
   final pendingIndices = <int>[
     for (var i = 0; i < total; i++)
       if (!completed.contains(i)) i,
@@ -610,7 +670,8 @@ Future<List<Map<String, Object>>> buildCreatorMethods(
 
   bool shouldStop() => aborted || (isCancelled?.call() ?? false);
 
-  Future<void> persistCheckpoint() {
+  Future<void> persistCheckpoint(
+      {required bool announce, required bool parallel}) {
     if (shouldStop()) return Future<void>.value();
     while (contiguousGroups < total && completed.contains(contiguousGroups)) {
       contiguousGroups++;
@@ -631,12 +692,17 @@ Future<List<Map<String, Object>>> buildCreatorMethods(
       } else if (onCheckpoint != null) {
         await onCheckpoint(offset, batch, snapshotMethods);
       }
+      if (announce && parallel && !shouldStop()) {
+        onBatch?.call(batch, total);
+        onStage?.call('正在蒸馏：已完成 $batch/$total 个');
+      }
     });
     checkpointChain = run.catchError((_) {});
     return run;
   }
 
-  Future<void> processGroup(int groupIndex, {required bool parallelMode}) async {
+  Future<void> processGroup(int groupIndex,
+      {required bool parallelMode}) async {
     final group = groups[groupIndex];
     final remaining = startOffset > group.start
         ? group.items.sublist(startOffset - group.start)
@@ -645,6 +711,8 @@ Future<List<Map<String, Object>>> buildCreatorMethods(
     if (!parallelMode) {
       onBatch?.call(batchNumber, total);
     }
+    final groupMethods = <String, Map<String, Object>>{};
+    CreatorWorkflowException? groupError;
     var subOffset = 0;
     while (subOffset < remaining.length) {
       if (shouldStop()) return;
@@ -658,26 +726,38 @@ Future<List<Map<String, Object>>> buildCreatorMethods(
         length += size;
         subOffset++;
       }
-      final batchError = await _distillBatch(
-        chunk,
-        complete,
-        methods: methods,
-        evidenceIds: evidenceIds,
-        batchCurrent: batchNumber,
-        batchTotal: total,
-        onStage: parallelMode ? null : onStage,
-      );
-      if (batchError != null) {
-        lastBatchError = batchError;
+      try {
+        final batchError = await _distillBatch(
+          chunk,
+          complete,
+          methods: groupMethods,
+          evidenceIds: evidenceIds,
+          batchCurrent: batchNumber,
+          batchTotal: total,
+          onStage: parallelMode ? null : onStage,
+        );
+        groupError ??= batchError;
+      } on CreatorWorkflowException catch (error) {
+        if (!requireComplete || shouldStop()) rethrow;
+        groupError ??= error;
       }
     }
     if (shouldStop()) return;
-    completed.add(groupIndex);
-    if (parallelMode) {
-      onBatch?.call(completed.length, total);
-      onStage?.call('正在蒸馏：已完成 ${completed.length}/$total 个');
+    if (groupError == null || !requireComplete) {
+      for (final entry in groupMethods.entries) {
+        final earlier = methods[entry.key];
+        methods[entry.key] = earlier == null
+            ? entry.value
+            : _mergeMethodEvidence(entry.value, earlier, evidenceIds);
+      }
     }
-    await persistCheckpoint();
+    if (groupError != null) {
+      lastBatchError = groupError;
+    } else {
+      completed.add(groupIndex);
+    }
+    await persistCheckpoint(
+        announce: groupError == null, parallel: parallelMode);
   }
 
   final parallelMode = effectiveConcurrency > 1;
@@ -715,6 +795,7 @@ Future<List<Map<String, Object>>> buildCreatorMethods(
   if (isCancelled?.call() ?? false) {
     throw const CreatorWorkflowException('专家生成已中断。');
   }
+  if (requireComplete && lastBatchError != null) throw lastBatchError!;
   if (methods.isEmpty) {
     final error = lastBatchError;
     if (error != null) throw error;

@@ -57,6 +57,9 @@ Future<({Map<String, dynamic> author, List<Map<String, dynamic>> works})>
   Map<String, dynamic>? checkpoint,
   Map<String, dynamic>? archivedAuthor,
   Future<void> Function(Map<String, Object?>)? onPage,
+  Future<void> Function(Map<String, dynamic> author,
+          List<Map<String, dynamic>> works, Map<String, Object?> checkpoint)?
+      onPersistPage,
   Future<void> Function(
           Map<String, dynamic> author, List<Map<String, dynamic>> works)?
       onPageWorks,
@@ -66,8 +69,8 @@ Future<({Map<String, dynamic> author, List<Map<String, dynamic>> works})>
   bool Function(String workId)? shouldRestorePersistedWork,
 }) async {
   final persistedCheckpoint = checkpoint?['persisted'] == true;
-  final persistMode =
-      latest == null && (persistedCheckpoint || onPageWorks != null);
+  final persistMode = latest == null &&
+      (persistedCheckpoint || onPageWorks != null || onPersistPage != null);
   if (checkpoint != null &&
       (checkpoint['author_id'] != authorId ||
           (!persistMode && restoreWork == null) ||
@@ -134,8 +137,8 @@ Future<({Map<String, dynamic> author, List<Map<String, dynamic>> works})>
     if (persistMode && onPageWorks != null && pageWorks.isNotEmpty) {
       await onPageWorks(author ?? archivedAuthor!, pageWorks);
     }
-    if (onPage != null) {
-      await onPage({
+    if (onPage != null || onPersistPage != null) {
+      final progress = <String, Object?>{
         'author_id': authorId,
         'next_cursor': cursor,
         'cursors': cursors.toList(),
@@ -145,7 +148,11 @@ Future<({Map<String, dynamic> author, List<Map<String, dynamic>> works})>
           for (final work in works.values)
             work['id'] as String: work['published_at'] as num,
         },
-      });
+      };
+      if (onPersistPage != null) {
+        await onPersistPage(author ?? archivedAuthor!, pageWorks, progress);
+      }
+      await onPage?.call(progress);
     }
     if (cursor != null && remaining() > 0 && pageDelay != null) {
       final delay = pageDelay(cursors.length);
@@ -404,8 +411,11 @@ class DouyinCreatorService {
       Map<String, Object> source,
       DouyinReadProgress onStatus) async {
     final cursor = source['cursor'];
-    onStatus(DouyinReadStep.reading,
-        cursor is int && cursor > 0 ? '正在读取公开作品…' : '正在读取博主和作品…');
+    onStatus(DouyinReadStep.reading, switch (source['work_id']) {
+      String() => '正在获取作品媒体地址…',
+      _ when cursor is int && cursor > 0 => '正在读取公开作品…',
+      _ => '正在读取博主和作品…',
+    });
     final output =
         await _run(runtime.python, ['-I', '-X', 'utf8', runtime.runner],
             workingDirectory: runtime.directory,

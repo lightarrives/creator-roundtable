@@ -29,6 +29,9 @@ abstract final class RoundtablePalette {
   static const aiCardFill = Color(0xFFF6FAFB);
   static const aiCardBorder = Color(0xFFE6EFF3);
   static const historyBg = Color(0xFFF8FBFD);
+  static const warningSurface = Color(0xFFFFFBF2);
+  static const warningDot = Color(0xFFD97706);
+  static const warningInk = Color(0xFF9A5B04);
 
   static const cardRadius = 14.0;
   static const controlRadius = 10.0;
@@ -1103,6 +1106,14 @@ class CreatorSyncLogEntry {
   final String text;
   final CreatorSyncLogState state;
 
+  String get label => switch (tag) {
+    '转写恢复' => '恢复',
+    '蒸馏进度' => '进度',
+    '转写组件' => '组件',
+    '防风控' => '限速',
+    _ => tag,
+  };
+
   CreatorSyncLogEntry copyWith({CreatorSyncLogState? state, String? text}) =>
       CreatorSyncLogEntry(
         time: time,
@@ -1186,7 +1197,7 @@ void appendCreatorSyncLogEntry(
   }
 }
 
-enum CreatorSyncVisualStatus { idle, running, success, failed }
+enum CreatorSyncVisualStatus { idle, running, success, paused, failed }
 
 /// Dedicated horizontal sync status bar with progress bar and collapsible
 /// real-time logs for the Creator Works page.
@@ -1230,6 +1241,11 @@ class CreatorSyncStatusBar extends StatelessWidget {
           const Color(0xFF1C9C5E),
           const Color(0xFFE6F7EE),
           const Color(0xFF18794B),
+        ),
+      CreatorSyncVisualStatus.paused => (
+          RoundtablePalette.warningDot,
+          RoundtablePalette.warningSurface,
+          RoundtablePalette.warningInk,
         ),
       CreatorSyncVisualStatus.failed => (
           const Color(0xFFCF3348),
@@ -1438,7 +1454,8 @@ class CreatorSyncStatusBar extends StatelessWidget {
                                 borderRadius: BorderRadius.circular(4),
                               ),
                               child: Text(
-                                entry.tag,
+                                entry.label,
+                                maxLines: 1,
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.w600,
@@ -1500,6 +1517,10 @@ class CreatorSyncStatusBar extends StatelessWidget {
                                     )
                                   : Text(
                                       mark,
+                                      semanticsLabel: entry.state ==
+                                              CreatorSyncLogState.active
+                                          ? '进行中'
+                                          : null,
                                       textAlign: TextAlign.center,
                                       style: TextStyle(
                                         fontSize: 12,

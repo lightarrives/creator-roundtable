@@ -338,8 +338,16 @@ class LocalWorkspaceStore {
   }
 
   Future<({String creatorId, int added})> importCreatorWorks(
+          Map<String, dynamic> author, List<Map<String, dynamic>> works,
+          {String channel = 'douyin', String? syncJobId}) =>
+      _importCreatorWorks(author, works,
+          channel: channel, syncJobId: syncJobId);
+
+  Future<({String creatorId, int added})> _importCreatorWorks(
       Map<String, dynamic> author, List<Map<String, dynamic>> works,
-      {String channel = 'douyin', String? syncJobId}) async {
+      {String channel = 'douyin',
+      String? syncJobId,
+      Future<void> Function(Transaction, String, int)? saveProgress}) async {
     final sourceAccountId = '${author['id'] ?? ''}'.trim();
     if (sourceAccountId.isEmpty ||
         works.any((work) =>
@@ -457,8 +465,7 @@ class LocalWorkspaceStore {
           'cover_url': '${work['cover'] ?? ''}',
           'source_url':
               'https://www.douyin.com/${images.isEmpty && body.isEmpty ? 'video' : 'note'}/$sourceWorkId',
-          'published_at':
-              ((work['published_at'] as num?)?.toInt() ?? 0) * 1000,
+          'published_at': ((work['published_at'] as num?)?.toInt() ?? 0) * 1000,
           'likes': (work['likes'] as num?)?.toInt() ?? 0,
           'comments': (work['comments'] as num?)?.toInt() ?? 0,
           'collects': (work['collects'] as num?)?.toInt() ?? 0,
@@ -474,8 +481,7 @@ class LocalWorkspaceStore {
             if (publisherId != null && publisherId.isNotEmpty)
               'publisher_account_id': publisherId,
             'images': images,
-            if (work['duration_ms'] case final int duration
-                when duration > 0)
+            if (work['duration_ms'] case final int duration when duration > 0)
               'duration_ms': duration,
             if (body.isNotEmpty || oldMetadata.containsKey('article_body'))
               'article_body': body,
@@ -499,8 +505,120 @@ class LocalWorkspaceStore {
           added++;
         }
       }
+      await saveProgress?.call(txn, creatorId, now);
     });
     return (creatorId: creatorId, added: added);
+  }
+
+  static const _importScope =
+      "kind = 'creator-import' AND json_extract(request_payload, '\$.creator_id') = ?";
+
+  static const _resumableImport =
+      "status IN ('paused', 'interrupted', 'failed')";
+
+  Future<LocalRow?> lastResumableCreatorImport(String creatorId) async =>
+      (await db.query('creator_jobs',
+              where: '$_importScope AND $_resumableImport',
+              whereArgs: [creatorId],
+              orderBy: 'created DESC, rowid DESC',
+              limit: 1))
+          .firstOrNull;
+
+  Future<({String creatorId, String jobId})> beginCreatorImport(
+    Map<String, dynamic> author,
+    List<Map<String, dynamic>> works,
+    Map<String, Object?> checkpoint, {
+    required bool fullProfile,
+    String? adoptSyncJob,
+  }) async {
+    final jobId = uuid.v4();
+    final saved = await _importCreatorWorks(author, works,
+        saveProgress: (txn, creatorId, now) async {
+      final active = await txn.query('creator_jobs',
+          columns: ['id'],
+          where: "$_importScope AND status != 'complete'",
+          whereArgs: [creatorId],
+          limit: 1);
+      if (active.isNotEmpty) throw StateError('该博主已有未完成的添加任务。');
+      final syncing = await txn.query('creator_jobs',
+          columns: ['id'],
+          where: "$_syncCreatorScope AND status = 'running'",
+          whereArgs: [creatorId],
+          limit: 1);
+      if (syncing.isNotEmpty) throw StateError('该博主正在同步，请稍后重试。');
+      if (adoptSyncJob != null) {
+        final changed = await txn.update(
+          'creator_jobs',
+          {'status': 'complete', 'stage': 'transferred', 'updated': now},
+          where:
+              "$_syncCreatorScope AND id = ? AND status IN ('failed', 'interrupted')",
+          whereArgs: [creatorId, adoptSyncJob],
+        );
+        if (changed != 1) throw StateError('同步断点已变化，请重新打开。');
+      }
+      await txn.insert('creator_jobs', {
+        'id': jobId,
+        'kind': 'creator-import',
+        'status': 'running',
+        'stage': checkpoint['next_cursor'] == null ? 'downloading' : 'saving',
+        'request_payload': jsonEncode({
+          'creator_id': creatorId,
+          'full_profile': fullProfile,
+        }),
+        'result_payload': jsonEncode(checkpoint),
+        'created': now,
+        'updated': now,
+      });
+    });
+    return (creatorId: saved.creatorId, jobId: jobId);
+  }
+
+  Future<void> saveCreatorImportPage(String jobId, Map<String, dynamic> author,
+      List<Map<String, dynamic>> works, Map<String, Object?> checkpoint) async {
+    await _importCreatorWorks(author, works,
+        saveProgress: (txn, creatorId, now) async {
+      final changed = await txn.update(
+        'creator_jobs',
+        {
+          'stage': checkpoint['next_cursor'] == null ? 'downloading' : 'saving',
+          'result_payload': jsonEncode(checkpoint),
+          'updated': now,
+        },
+        where: "$_importScope AND id = ? AND status = 'running'",
+        whereArgs: [creatorId, jobId],
+      );
+      if (changed != 1) throw StateError('添加任务已结束，无法保存进度。');
+    });
+  }
+
+  Future<void> resumeCreatorImport(String jobId) async {
+    final changed = await db.update(
+      'creator_jobs',
+      {
+        'status': 'running',
+        'error': null,
+        'updated': DateTime.now().millisecondsSinceEpoch
+      },
+      where: "id = ? AND kind = 'creator-import' AND $_resumableImport",
+      whereArgs: [jobId],
+    );
+    if (changed != 1) throw StateError('添加任务状态已变化，请刷新后重试。');
+  }
+
+  Future<void> updateCreatorImport(String jobId,
+      {String? stage, String? status, String? error}) async {
+    final changed = await db.update(
+      'creator_jobs',
+      {
+        if (stage != null) 'stage': stage,
+        if (status != null) 'status': status,
+        'error': error,
+        'updated': DateTime.now().millisecondsSinceEpoch,
+      },
+      where: "id = ? AND kind = 'creator-import' AND status = 'running'",
+      whereArgs: [jobId],
+    );
+    if (changed != 1) throw StateError('添加任务状态已变化。');
   }
 
   Future<void> saveCreatorImageText({
@@ -896,6 +1014,12 @@ class LocalWorkspaceStore {
     String? resumeId,
   }) =>
       db.transaction((txn) async {
+        final importing = await txn.query('creator_jobs',
+            columns: ['id'],
+            where: "$_importScope AND status != 'complete'",
+            whereArgs: [creatorId],
+            limit: 1);
+        if (importing.isNotEmpty) throw StateError('请先继续该博主的添加任务。');
         final running = await txn.query('creator_jobs',
             columns: ['id'],
             where: "$_syncCreatorScope AND status = 'running'",
@@ -992,10 +1116,44 @@ class LocalWorkspaceStore {
       SET status = 'running', error = NULL, updated = ?,
           result_payload = json_remove(result_payload, '$.model_response_error')
       WHERE id = ? AND kind = 'creator-expert'
-        AND status IN ('failed', 'interrupted', 'queued')""",
+        AND status IN ('failed', 'interrupted', 'paused', 'queued')""",
       [DateTime.now().millisecondsSinceEpoch, id],
     );
     if (changed != 1) throw StateError('任务状态已经变化，请刷新后重试。');
+  }
+
+  Future<void> resumeCreatorExpertWithModel(
+      String id,
+      Map<String, Object> model,
+      Map<String, Map<String, Object?>> batchModels) async {
+    final changed = await db.rawUpdate(
+      r"""UPDATE creator_jobs
+      SET status = 'running', error = NULL, updated = ?, model_snapshot = ?,
+          result_payload = json_set(json_remove(result_payload, '$.model_response_error'),
+            '$.batch_models', json(?))
+      WHERE id = ? AND kind = 'creator-expert'
+        AND status IN ('failed', 'interrupted', 'paused')""",
+      [
+        DateTime.now().millisecondsSinceEpoch,
+        jsonEncode(model),
+        jsonEncode(batchModels),
+        id
+      ],
+    );
+    if (changed != 1) throw StateError('任务状态已经变化，请刷新后重试。');
+  }
+
+  Future<void> pauseCreatorExpertJob(String id,
+      {bool interrupted = false}) async {
+    await db.update(
+        'creator_jobs',
+        {
+          'status': interrupted ? 'interrupted' : 'paused',
+          'error': interrupted ? '任务已中断，可继续蒸馏。' : '已暂停，可继续蒸馏。',
+          'updated': DateTime.now().millisecondsSinceEpoch,
+        },
+        where: "id = ? AND kind = 'creator-expert' AND status = 'running'",
+        whereArgs: [id]);
   }
 
   Future<void> checkpointCreatorExpertJob(
@@ -1004,20 +1162,24 @@ class LocalWorkspaceStore {
     int batch,
     List<Map<String, Object>> methods, {
     List<int>? completedGroups,
+    Map<String, Map<String, Object?>>? batchModels,
   }) async {
-    final changed = await db.update(
-        'creator_jobs',
-        {
-          'result_payload': jsonEncode({
-            'evidence_offset': offset,
-            'batch': batch,
-            'accepted_methods': methods,
-            if (completedGroups != null) 'completed_groups': completedGroups,
-          }),
-          'updated': DateTime.now().millisecondsSinceEpoch,
-        },
-        where: "id = ? AND kind = 'creator-expert' AND status = 'running'",
-        whereArgs: [id]);
+    final changed = await db.rawUpdate(
+      r"""UPDATE creator_jobs
+      SET result_payload = json_patch(result_payload, json(?)), updated = ?
+      WHERE id = ? AND kind = 'creator-expert' AND status = 'running'""",
+      [
+        jsonEncode({
+          'evidence_offset': offset,
+          'batch': batch,
+          'accepted_methods': methods,
+          'completed_groups': completedGroups,
+          if (batchModels != null) 'batch_models': batchModels,
+        }),
+        DateTime.now().millisecondsSinceEpoch,
+        id,
+      ],
+    );
     if (changed != 1) throw StateError('任务已经结束，无法保存进度。');
   }
 
@@ -1040,6 +1202,23 @@ class LocalWorkspaceStore {
       ],
     );
     if (changed != 1) throw StateError('任务已经结束，无法保存方法复核结果。');
+  }
+
+  Future<void> checkpointCreatorGraphBatch(
+    String id, {
+    required bool topics,
+    required String key,
+    required List<Map<String, Object>> result,
+  }) async {
+    final field = topics ? 'graph_topic_batches' : 'graph_precedence_batches';
+    final path = '\$.$field."$key"';
+    final changed = await db.rawUpdate(
+      r"""UPDATE creator_jobs
+      SET result_payload = json_set(result_payload, ?, json(?)), updated = ?
+      WHERE id = ? AND kind = 'creator-expert' AND status = 'running'""",
+      [path, jsonEncode(result), DateTime.now().millisecondsSinceEpoch, id],
+    );
+    if (changed != 1) throw StateError('任务已经结束，无法保存知识图谱进度。');
   }
 
   Future<LocalRow?> lastResumableCreatorAssetJob(String kind) async =>
@@ -1135,17 +1314,14 @@ class LocalWorkspaceStore {
       }
       final version = baseVersion + 1;
       final now = DateTime.now().millisecondsSinceEpoch;
-      final saved = await txn.update(
-          'creator_jobs',
-          {
-            'status': 'complete',
-            'stage': 'published',
-            'result_payload':
-                jsonEncode({'expert_id': creatorId, 'expert_version': version}),
-            'updated': now,
-          },
-          where: 'id = ? AND status = ?',
-          whereArgs: [jobId, 'running']);
+      final saved = await txn.rawUpdate(r"""UPDATE creator_jobs
+          SET status = 'complete', stage = 'published', updated = ?,
+              result_payload = json_set(json_remove(result_payload, '$.accepted_methods',
+                '$.reconciled_methods', '$.model_response_error',
+                '$.graph_topic_batches', '$.graph_precedence_batches'),
+                '$.expert_id', ?, '$.expert_version', ?)
+          WHERE id = ? AND status = 'running'""",
+          [now, creatorId, version, jobId]);
       if (saved != 1) throw StateError('专家任务已结束，请重新提交。');
       await txn.insert('creator_experts', {
         'id': creatorId,

@@ -26,7 +26,8 @@ typedef RoundtableModel = ({
 class RoundtableChatSession {
   String? active;
   final drafts = <String?, String>{};
-  // A null selection follows the default for published experts.
+  final expertsChanged = ValueNotifier(0);
+  // A null selection follows the default for available experts.
   Set<String>? selected;
 
   bool includesExpert(String id) => selected?.contains(id) ?? true;
@@ -89,12 +90,15 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
   late bool _expanded = widget.initiallyExpanded;
   bool _showHistory = true;
   bool _selecting = false;
+  bool _expertsLoaded = false;
+  int _expertRead = 0;
   int _suggestionPage = 0;
   CancelToken? _running;
 
   @override
   void initState() {
     super.initState();
+    _session.expertsChanged.addListener(_refreshExperts);
     _load();
   }
 
@@ -136,25 +140,55 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
     ];
   }
 
+  Future<List<LocalRow>> _readExperts() async {
+    final ready = <LocalRow>[];
+    for (final creator in widget.creators) {
+      final creatorId = creator['id'] as String;
+      final expert = await creatorExpertForQuestions(widget.store, creatorId);
+      if (expert == null) continue;
+      final rawEvidence = expert['evidence'] as String? ?? '[]';
+      if (evidenceNeedsTitleHydration(rawEvidence)) {
+        await _ensureCreatorTitles(creatorId);
+      }
+      ready.add({
+        ...expert,
+        'evidence': hydrateEvidenceTitles(rawEvidence, _workTitles),
+        'name': creator['name'],
+        'avatar_url': creator['avatar_url'],
+      });
+    }
+    return ready;
+  }
+
+  void _replaceExperts(List<LocalRow> ready) {
+    _experts
+      ..clear()
+      ..addAll(ready);
+    _selected
+      ..clear()
+      ..addAll(ready.map((expert) => expert['id'] as String)
+          .where(_session.includesExpert));
+  }
+
+  Future<void> _refreshExperts() async {
+    if (!_expertsLoaded) return;
+    final read = ++_expertRead;
+    try {
+      final ready = await _readExperts();
+      if (!mounted || read != _expertRead) return;
+      setState(() => _replaceExperts(ready));
+    } catch (_) {
+      if (mounted && read == _expertRead) {
+        setState(() => _error = '无法刷新专家列表，请重新打开会话。');
+      }
+    }
+  }
+
   Future<void> _load() async {
+    final expertRevision = _session.expertsChanged.value;
     try {
       final chats = await widget.store.roundtableChats();
-      final ready = <LocalRow>[];
-      for (final creator in widget.creators) {
-        final creatorId = creator['id'] as String;
-        final expert = await widget.store.latestCreatorExpert(creatorId);
-        if (expert == null) continue;
-        final rawEvidence = expert['evidence'] as String? ?? '[]';
-        if (evidenceNeedsTitleHydration(rawEvidence)) {
-          await _ensureCreatorTitles(creatorId);
-        }
-        ready.add({
-          ...expert,
-          'evidence': hydrateEvidenceTitles(rawEvidence, _workTitles),
-          'name': creator['name'],
-          'avatar_url': creator['avatar_url'],
-        });
-      }
+      final ready = await _readExperts();
       final active = _session.active;
       final id = chats.any((row) => row['id'] == active) ? active : null;
       final turns = id == null
@@ -166,15 +200,16 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
         _chats = chats;
         _chatId = id;
         _turns = turns;
-        _experts.addAll(ready);
-        _selected.addAll(ready
-            .map((expert) => expert['id'] as String)
-            .where(_session.includesExpert));
+        _replaceExperts(ready);
       });
     } catch (_) {
       if (mounted) setState(() => _error = '无法读取本地专家和对话。');
     } finally {
       if (mounted) {
+        _expertsLoaded = true;
+        if (expertRevision != _session.expertsChanged.value) {
+          unawaited(_refreshExperts());
+        }
         setState(() => _loading = false);
         _showLatestMessages();
         _focusQuestionAfterLayout();
@@ -196,6 +231,8 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
 
   @override
   void dispose() {
+    _session.expertsChanged.removeListener(_refreshExperts);
+    if (widget.session == null) _session.expertsChanged.dispose();
     _running?.cancel();
     if (!_loading) {
       _session.active = _chatId;

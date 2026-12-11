@@ -2,8 +2,75 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:creator_roundtable/pages/creator_roundtable/services/creator_graph_precedence.dart';
+import 'package:creator_roundtable/pages/creator_roundtable/services/creator_graph_checkpoint.dart';
 
 void main() {
+  test('前置关系续跑跳过已检查的空批次，并保留已保存的关系', () async {
+    final evidence = [
+      for (var i = 0; i < 9; i++)
+        <String, Object>{
+          'id': 'e$i',
+          'text': '先核对实际发票，再确认审批人。',
+        },
+    ];
+    final methods = [
+      for (final (id, label) in [('a', '核对实际发票'), ('b', '确认审批人')])
+        <String, Object>{
+          'id': id,
+          'problem': label,
+          'steps': [
+            {
+              'action': label,
+              'evidence_ids': [for (final item in evidence) item['id']]
+            }
+          ]
+        },
+    ];
+    final stored = <String, List<Map<String, Object>>>{};
+    final requests = <String>[];
+    (int, int)? restored;
+    final progress = <(int, int)>[];
+    Future<List<Map<String, Object>>> run({bool interrupt = false}) =>
+        buildCreatorGraphPrecedence(
+          methods: methods,
+          evidence: evidence,
+          previous: null,
+          checkpoint: CreatorGraphCheckpoint(jsonDecode(jsonEncode(stored)),
+              save: (key, result) async => stored[key] = result),
+          onResume: (saved, total) => restored = (saved, total),
+          onBatchSaved: (saved, total) => progress.add((saved, total)),
+          complete: (_, input) async {
+            final source =
+                ((input as Map)['sources'] as List).first['id'] as String;
+            requests.add(source);
+            if (source == 'e8' && interrupt) throw StateError('暂停');
+            if (source != 'e0') return '{"precedence":[]}';
+            return jsonEncode({
+              'precedence': [
+                {
+                  'source_id': source,
+                  'before': 'a',
+                  'after': 'b',
+                  'before_quote': '核对实际发票',
+                  'after_quote': '确认审批人'
+                },
+              ]
+            });
+          },
+        );
+    await expectLater(run(interrupt: true), throwsStateError);
+    expect(stored.length, 2);
+    expect(stored.values.last, isEmpty);
+    expect(progress, [(1, 3), (2, 3)]);
+    progress.clear();
+    requests.clear();
+    final resumed = await run();
+    expect(restored, (2, 3));
+    expect(progress, [(3, 3)]);
+    expect(requests, ['e8']);
+    expect(resumed.single['source_id'], 'e0');
+  });
+
   test('前置关系必须有两个方法共同引用的明确顺序原文', () async {
     Map<String, Object> method(
             String id, String action, List<String> sources) =>

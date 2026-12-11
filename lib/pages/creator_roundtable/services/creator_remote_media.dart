@@ -89,7 +89,10 @@ class CreatorRemoteMedia {
     required CancelToken cancel,
     void Function(String)? onVideoFailure,
     void Function(int current, int total)? onWork,
+    void Function(int processed)? onWorkProcessed,
     void Function(String sourceWorkId)? onVideoReady,
+    void Function()? onTranscriptSaved,
+    Future<Map<String, dynamic>> Function(String sourceWorkId)? resolveWork,
     Duration Function()? interWorkDelay,
   }) async {
     final inputs = {for (final work in works) work['id']: work};
@@ -114,6 +117,8 @@ class CreatorRemoteMedia {
         .toList();
     final cancelDone = cancel.whenCancel.then<void>((_) {}, onError: (_) {});
     var performedNetworkRead = false;
+    var completed = 0;
+    void reportWorkComplete() => onWorkProcessed?.call(++completed);
     for (final (index, work) in matchedWorks.indexed) {
       if (cancel.isCancelled) break;
       if (performedNetworkRead &&
@@ -126,12 +131,22 @@ class CreatorRemoteMedia {
         }
       }
       performedNetworkRead = false;
-      final input = inputs[work['source_work_id']]!;
+      final sourceId = work['source_work_id'] as String;
+      var input = inputs[sourceId]!;
       onWork?.call(index + 1, matchedWorks.length);
+      if (resolveWork != null && input['restore_media'] == true) {
+        input = await resolveWork(sourceId);
+        if (cancel.isCancelled) break;
+        if (input['id'] != sourceId) {
+          throw const DouyinCreatorException('重新读取的抖音作品标识不符。');
+        }
+        performedNetworkRead = true;
+      }
       final workId = work['id'] as String;
       var sourceVersion = work['source_version'] as int;
       final transcript = work['transcript'] as String? ?? '';
       final subtitle = input['subtitle_url'];
+      var subtitleSaved = false;
       if (transcript.isEmpty && subtitle is String && subtitle.isNotEmpty) {
         performedNetworkRead = true;
         try {
@@ -158,17 +173,20 @@ class CreatorRemoteMedia {
           );
           sourceVersion++;
           transcripts++;
+          subtitleSaved = true;
         } on Exception {
           if (!cancel.isCancelled) failedSubtitles++;
         } on StateError {
           if (!cancel.isCancelled) failedSubtitles++;
         }
+        if (subtitleSaved) onTranscriptSaved?.call();
       }
       if (cancel.isCancelled) break;
       final metadata = jsonDecode(work['metadata'] as String) as Map;
       final imageUrls =
           (metadata['images'] as List? ?? const []).cast<String>();
       if (imageUrls.isNotEmpty) {
+        final previousFailures = failedImages;
         final imageDir = Directory('${root.path}/images');
         for (final (index, source) in imageUrls.indexed) {
           if (cancel.isCancelled) break;
@@ -217,10 +235,14 @@ class CreatorRemoteMedia {
             }
           }
         }
+        if (!cancel.isCancelled && failedImages == previousFailures) {
+          reportWorkComplete();
+        }
         continue;
       }
       final existing = creatorArchivedMediaName(metadata);
       if (existing != null && await existsInAnyRoot('media', existing)) {
+        reportWorkComplete();
         onVideoReady?.call(work['source_work_id'] as String);
         continue;
       }
@@ -229,6 +251,8 @@ class CreatorRemoteMedia {
         if (url == '' && (input['images'] as List?)?.isEmpty == true) {
           failed++;
           onVideoFailure?.call('抖音没有提供可下载的原片地址。');
+        } else if (subtitleSaved) {
+          reportWorkComplete();
         }
         continue;
       }
@@ -252,6 +276,7 @@ class CreatorRemoteMedia {
         );
         if (saved) {
           archived++;
+          reportWorkComplete();
           onVideoReady?.call(work['source_work_id'] as String);
         }
       } on DioException catch (error) {
