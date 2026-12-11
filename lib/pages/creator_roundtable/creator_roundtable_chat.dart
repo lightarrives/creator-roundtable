@@ -43,6 +43,7 @@ class CreatorRoundtableChat extends StatefulWidget {
       required this.store,
       required this.creators,
       required this.resolveModel,
+      this.resolveModelStream,
       this.initiallyExpanded = false,
       this.expertsOnly = false,
       this.avatarBuilder,
@@ -55,6 +56,8 @@ class CreatorRoundtableChat extends StatefulWidget {
   final LocalWorkspaceStore store;
   final List<LocalRow> creators;
   final Future<RoundtableModel> Function(CancelToken) resolveModel;
+  final Future<CreatorStreamCompletion?> Function(CancelToken)?
+      resolveModelStream;
   final bool initiallyExpanded, expertsOnly;
   final Widget Function(LocalRow, double)? avatarBuilder;
   final RoundtableChatSession? session;
@@ -79,6 +82,7 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
   late final _session = widget.session ?? RoundtableChatSession();
   Map<String?, String> get _drafts => _session.drafts;
   List<LocalRow> _chats = const [], _turns = const [];
+  List<LocalRow> _streamingTurns = const [];
   String? _chatId, _error, _pendingQuestion;
   Future<List<LocalRow>>? _historyMatches;
   bool _loading = true;
@@ -312,6 +316,7 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
       _running = token;
       _question.clear();
       _pendingQuestion = question;
+      _streamingTurns = const [];
       _selecting = false;
       _error = null;
     });
@@ -327,11 +332,80 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
         modelSnapshot = const {'source': 'local'};
       } else {
         final model = await widget.resolveModel(token);
+        final streamComplete = await widget.resolveModelStream?.call(token);
         modelSnapshot = model.snapshot;
+        String streamKeyOf(Map<String, Object?> expert) =>
+            '${expert['id'] ?? expert['name'] ?? 'summary'}';
         replies = await answerCreatorRoundtable(
           question: question,
           complete: model.complete,
+          completeStream: streamComplete,
           experts: experts,
+          onReplyStart: (expert) {
+            if (!mounted || token.isCancelled) return;
+            final key = streamKeyOf(expert);
+            final followReply =
+                !_messages.hasClients || _messages.position.extentAfter < 64;
+            setState(() {
+              final next = List<LocalRow>.from(_streamingTurns);
+              if (next.every((row) => row['stream_key'] != key)) {
+                next.add({
+                  'stream_key': key,
+                  'role': 'assistant',
+                  'content': '',
+                  'expert_snapshot': jsonEncode({'expert': expert}),
+                  'evidence': '[]',
+                  'streaming': true,
+                });
+              }
+              _streamingTurns = next;
+            });
+            if (followReply) _showLatestMessages();
+          },
+          onReplyDelta: (expert, preview) {
+            if (!mounted || token.isCancelled) return;
+            final key = streamKeyOf(expert);
+            final index = _streamingTurns
+                .indexWhere((row) => row['stream_key'] == key);
+            if (index < 0) return;
+            final followReply =
+                !_messages.hasClients || _messages.position.extentAfter < 64;
+            setState(() {
+              final next = List<LocalRow>.from(_streamingTurns);
+              final target = Map<String, Object?>.from(next[index]);
+              target['content'] = preview;
+              next[index] = target;
+              _streamingTurns = next;
+            });
+            if (followReply) _showLatestMessages();
+          },
+          onReplyDone: (reply) {
+            if (!mounted || token.isCancelled) return;
+            final expert = reply['expert'] as Map<String, Object?>;
+            final key = streamKeyOf(expert);
+            final followReply =
+                !_messages.hasClients || _messages.position.extentAfter < 64;
+            final finalized = <String, Object?>{
+              'stream_key': key,
+              'role': 'assistant',
+              'content': reply['text'],
+              'expert_snapshot': jsonEncode({'expert': expert}),
+              'evidence': jsonEncode(reply['evidence']),
+              'streaming': false,
+            };
+            setState(() {
+              final next = List<LocalRow>.from(_streamingTurns);
+              final index =
+                  next.indexWhere((row) => row['stream_key'] == key);
+              if (index >= 0) {
+                next[index] = finalized;
+              } else {
+                next.add(finalized);
+              }
+              _streamingTurns = next;
+            });
+            if (followReply) _showLatestMessages();
+          },
           context: _turns.reversed.take(6).toList().reversed.map((turn) {
             final content = turn['content'] as String;
             return '${turn['role']}: ${String.fromCharCodes(content.runes.take(1200))}';
@@ -355,6 +429,7 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
       setState(() {
         _chatId = id;
         _pendingQuestion = null;
+        _streamingTurns = const [];
         _chats = chats;
         _historyMatches = _searchHistory();
         _turns = turns;
@@ -382,6 +457,7 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
         setState(() {
           _running = null;
           _pendingQuestion = null;
+          _streamingTurns = const [];
         });
       }
     }
@@ -1319,19 +1395,22 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
               ),
             if (pending != null) ...[
               _message({'role': 'user', 'content': pending}),
-              Semantics(
-                liveRegion: true,
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Row(
-                    children: [
-                      CupertinoActivityIndicator(),
-                      SizedBox(width: 8),
-                      Text('专家正在回答…'),
-                    ],
+              for (final streamingTurn in _streamingTurns)
+                _message(streamingTurn),
+              if (_streamingTurns.isEmpty)
+                Semantics(
+                  liveRegion: true,
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Row(
+                      children: [
+                        CupertinoActivityIndicator(),
+                        SizedBox(width: 8),
+                        Text('专家正在回答…'),
+                      ],
+                    ),
                   ),
                 ),
-              ),
             ],
           ],
         ),
@@ -1450,12 +1529,25 @@ class _CreatorRoundtableChatState extends State<CreatorRoundtableChat> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  SelectableText(
-                    turn['content'] as String,
-                    style: messageStyle?.copyWith(
-                      color: dark ? scheme.onSurface : const Color(0xFF243446),
+                  if (turn['streaming'] == true &&
+                      (turn['content'] as String).isEmpty)
+                    _StreamingShimmerText(
+                      text: '正在思考…',
+                      style: messageStyle?.copyWith(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        color: dark
+                            ? scheme.onSurfaceVariant
+                            : const Color(0xFF9CA3AF),
+                      ),
+                    )
+                  else
+                    SelectableText(
+                      turn['content'] as String,
+                      style: messageStyle?.copyWith(
+                        color: dark ? scheme.onSurface : const Color(0xFF243446),
+                      ),
                     ),
-                  ),
                   if (sources.isNotEmpty) ...[
                     const SizedBox(height: 10),
                     _RoundtableCitations(
@@ -1802,6 +1894,53 @@ class _RoundtableCitationToggleChip extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _StreamingShimmerText extends StatefulWidget {
+  const _StreamingShimmerText({required this.text, this.style});
+
+  final String text;
+  final TextStyle? style;
+
+  @override
+  State<_StreamingShimmerText> createState() => _StreamingShimmerTextState();
+}
+
+class _StreamingShimmerTextState extends State<_StreamingShimmerText>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1400),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final baseColor = widget.style?.color ?? const Color(0xFF9CA3AF);
+    final highlightColor = baseColor.withValues(alpha: 0.35);
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, child) {
+        final slide = _controller.value * 2 - 0.5;
+        return ShaderMask(
+          blendMode: BlendMode.srcIn,
+          shaderCallback: (bounds) => LinearGradient(
+            begin: Alignment(slide - 0.4, 0),
+            end: Alignment(slide + 0.4, 0),
+            colors: [baseColor, highlightColor, baseColor],
+            stops: const [0.0, 0.5, 1.0],
+          ).createShader(bounds),
+          child: child,
+        );
+      },
+      child: Text(widget.text, style: widget.style),
     );
   }
 }

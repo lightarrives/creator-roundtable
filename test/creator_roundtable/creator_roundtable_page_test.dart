@@ -2876,6 +2876,69 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('设置展示席位支持多位博主并行生成形象并自动分配不同席位', (tester) async {
+    const creators = [
+      {
+        'id': 'a',
+        'name': '并行博主甲',
+        'avatar_url': 'https://p3.douyinpic.com/a.png',
+        'work_count': 1,
+      },
+      {
+        'id': 'b',
+        'name': '并行博主乙',
+        'avatar_url': 'https://p3.douyinpic.com/b.png',
+        'work_count': 1,
+      },
+    ];
+    final root =
+        Directory.systemTemp.createTempSync('roundtable-seat-parallel-');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final png = File('assets/images/creator_roundtable_douyin.png')
+        .copySync('${root.path}/portrait.png');
+    final portraits = _ParallelSeatPortraitFixture(png);
+    await open(
+      tester,
+      const Size(920, 760),
+      creators: creators,
+      configureModels: true,
+      portraits: portraits,
+      mediaDirectory: () async => root,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('roundtable-seat-settings')));
+    await tester.pumpAndSettle();
+    expect(find.text('一键并行生成'), findsOneWidget);
+
+    await tester.tap(find.text('一键并行生成'));
+    await tester.pump();
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump();
+
+    // 两位博主同时进入生成中，且分配到了互不冲突的 0 席和 1 席
+    expect(portraits.inFlightSlots, {'a': 0, 'b': 1});
+    expect(find.text('生成中…'), findsNWidgets(2));
+
+    // 乱序完成（乙先完成、甲后完成），两者均自动入座
+    portraits.complete('b');
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已展示 1 / 8 席'), findsOneWidget);
+
+    portraits.complete('a');
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已展示 2 / 8 席'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('展示席位  2 / 8'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('旧席位缺图时自动补生成，重绘或重开复用已保存形象', (tester) async {
     SharedPreferences.setMockInitialValues({
       'creator_roundtable.display_seats.v1': ['a'],
@@ -4053,6 +4116,7 @@ class _DistillableImportStore extends _ImportStore {
     int evidenceOffset,
     int batch,
     List<Map<String, Object>> acceptedMethods, {
+    List<int>? completedGroups,
     int? reconciledBaseVersion,
     List<Map<String, Object>>? reconciledMethods,
   }) async {}
@@ -4114,6 +4178,44 @@ class _TextOnlyCredentials extends Fake implements ModelServiceStore {
   @override
   Future<String?> getApiKey(String providerId) async =>
       providerId == 'deepseek' ? 'sk-deepseek-test' : null;
+}
+
+class _ParallelSeatPortraitFixture extends Fake
+    implements CreatorSeatPortraitService {
+  _ParallelSeatPortraitFixture(this.png);
+
+  final File png;
+  final Map<String, int> inFlightSlots = <String, int>{};
+  final Map<String, Completer<void>> _gates = <String, Completer<void>>{};
+  final Set<String> _ready = <String>{};
+
+  void complete(String creatorId) {
+    _ready.add(creatorId);
+    _gates[creatorId]?.complete();
+  }
+
+  @override
+  Future<File?> load(
+          Directory root, String creatorId, String avatar, int slot) async =>
+      _ready.contains(creatorId) ? png : null;
+
+  @override
+  Future<File> generate({
+    required Directory root,
+    required String creatorId,
+    required String avatar,
+    required int slot,
+    required AiProviderConfig provider,
+    required String model,
+    required String key,
+    required CancelToken cancel,
+    String gender = '',
+  }) async {
+    inFlightSlots[creatorId] = slot;
+    final gate = _gates.putIfAbsent(creatorId, Completer<void>.new);
+    await gate.future;
+    return png;
+  }
 }
 
 class _DelayedProfileRefreshStore extends _ProfileImportStore {

@@ -328,6 +328,25 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
   }
   final _autoPortraitAttempts = <String, String>{};
   final _pendingSeatWrites = <String>{};
+  final _reservedSeatSlots = <int, String>{};
+
+  int _reservedSlotFor(String creatorId) {
+    for (final entry in _reservedSeatSlots.entries) {
+      if (entry.value == creatorId) return entry.key;
+    }
+    return -1;
+  }
+
+  int _firstAvailableSeatSlot(List<String> seats, String creatorId) {
+    final existing = seats.indexOf(creatorId);
+    if (existing >= 0) return existing;
+    final reserved = _reservedSlotFor(creatorId);
+    if (reserved >= 0) return reserved;
+    for (var i = 0; i < seats.length; i++) {
+      if (seats[i].isEmpty && !_reservedSeatSlots.containsKey(i)) return i;
+    }
+    return -1;
+  }
   final _chatSession = RoundtableChatSession();
   late bool _creatorListExpanded;
   final _stageFrameKey = GlobalKey();
@@ -1387,6 +1406,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               onOpenEvidence: (evidence) => _showArchivedWork(store, evidence),
               resolveModel: (token) =>
                   _resolveRoundtableModel(selectedModel, token),
+              resolveModelStream: (token) =>
+                  _resolveRoundtableModelStream(selectedModel, token),
             );
           },
         );
@@ -1972,7 +1993,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         creatorRoundtableMaxSeats,
         (index) => index < _seatIds.length ? _seatIds[index] : '',
       );
-      final slot = seats.indexOf('');
+      final slot = _firstAvailableSeatSlot(seats, id);
       if (slot < 0) {
         emit(
           CreatorTaskState.paused,
@@ -1985,6 +2006,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         '正在后台生成第 ${slot + 1} 席形象，与作品处理并行…',
       );
       _pendingSeatWrites.add(id);
+      _reservedSeatSlots[slot] = id;
+      _portraitJobChanges.value++;
       try {
         final existing = await _seatPortrait(creator, slot);
         if (!mounted) return;
@@ -2008,6 +2031,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           );
           return;
         }
+        final prefs = await SharedPreferences.getInstance();
+        if (!mounted) return;
         final latestSeats = List<String>.generate(
           creatorRoundtableMaxSeats,
           (index) => index < _seatIds.length ? _seatIds[index] : '',
@@ -2016,8 +2041,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           emit(CreatorTaskState.done, '圆桌形象已就绪。');
           return;
         }
-        final targetSlot =
-            latestSeats[slot].isEmpty ? slot : latestSeats.indexOf('');
+        final targetSlot = latestSeats[slot].isEmpty
+            ? slot
+            : _firstAvailableSeatSlot(latestSeats, id);
         if (targetSlot < 0) {
           emit(
             CreatorTaskState.paused,
@@ -2026,6 +2052,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           return;
         }
         if (targetSlot != slot) {
+          if (_reservedSeatSlots[slot] == id) _reservedSeatSlots.remove(slot);
+          _reservedSeatSlots[targetSlot] = id;
+          _portraitJobChanges.value++;
           emit(
             CreatorTaskState.running,
             '正在后台生成第 ${targetSlot + 1} 席形象…',
@@ -2049,11 +2078,17 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
             return;
           }
         }
-        latestSeats[targetSlot] = id;
-        final prefs = await SharedPreferences.getInstance();
-        if (!mounted) return;
-        setState(() => _seatIds = latestSeats);
-        final saved = await prefs.setStringList(_seatsPreference, latestSeats);
+        final commitSeats = List<String>.generate(
+          creatorRoundtableMaxSeats,
+          (index) => index < _seatIds.length ? _seatIds[index] : '',
+        );
+        if (commitSeats.contains(id)) {
+          emit(CreatorTaskState.done, '圆桌形象已就绪。');
+          return;
+        }
+        commitSeats[targetSlot] = id;
+        setState(() => _seatIds = commitSeats);
+        final saved = await prefs.setStringList(_seatsPreference, commitSeats);
         if (!saved) {
           if (mounted &&
               targetSlot < _seatIds.length &&
@@ -2070,8 +2105,12 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         );
         if (mounted) setState(() {});
       } finally {
+        _reservedSeatSlots.removeWhere((_, owner) => owner == id);
         _pendingSeatWrites.remove(id);
-        if (mounted) setState(() {});
+        if (mounted) {
+          _portraitJobChanges.value++;
+          setState(() {});
+        }
       }
     } catch (_) {
       emit(CreatorTaskState.failed, '自动安排席位失败，可在展示席位重试。');
@@ -2354,6 +2393,29 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       }
     }
 
+    Future<void> assignSeatAndPersist(int assignedSlot, String creatorId) async {
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      final next = List<String>.generate(
+        limit,
+        (index) => index < _seatIds.length ? _seatIds[index] : '',
+      );
+      if (next.contains(creatorId) || next[assignedSlot].isNotEmpty) return;
+      next[assignedSlot] = creatorId;
+      draft[assignedSlot] = creatorId;
+      final previous = List<String>.of(_seatIds);
+      setState(() => _seatIds = next);
+      final persisted = await prefs.setStringList(_seatsPreference, next);
+      if (!mounted) return;
+      if (!persisted) {
+        draft[assignedSlot] = '';
+        setState(() => _seatIds = previous);
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(const SnackBar(content: Text('展示席位保存失败')));
+      }
+    }
+
+    var dialogOpen = true;
     await showRoundtableDialog<void>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
@@ -2361,6 +2423,19 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           listenable: _portraitJobChanges,
           builder: (context, _) {
             final occupied = draft.where((id) => id.isNotEmpty).length;
+            final parallelCandidates = <LocalRow>[
+              for (final creator in creators)
+                if (_hasSeatAvatar(creator) &&
+                    !draft.contains(creator['id']) &&
+                    _reservedSlotFor(creator['id'] as String) < 0)
+                  creator,
+            ];
+            final freeSlotsCount = [
+              for (var i = 0; i < limit; i++)
+                if (draft[i].isEmpty && !_reservedSeatSlots.containsKey(i)) i,
+            ].length;
+            final canBatchGenerate =
+                parallelCandidates.length >= 2 && freeSlotsCount >= 2;
             return UiContentDialog(
               size: UiDialogSize.compact,
               child: Padding(
@@ -2369,10 +2444,37 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    UiSheetHeader(
-                      showCloseTooltip: false,
-                      title: '设置展示席位',
-                      onClose: () => Navigator.pop(dialogContext),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Text(
+                          '设置展示席位',
+                          style:
+                              Theme.of(context).textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                    color: RoundtablePalette.ink,
+                                  ),
+                        ),
+                        const SizedBox(width: 6),
+                        Tooltip(
+                          message: '需先生成形象后再上桌，支持多位博主并行生成形象。',
+                          child: Icon(
+                            CupertinoIcons.info_circle,
+                            size: 15,
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const Spacer(),
+                        UiIconButton(
+                          tooltip: '关闭',
+                          showTooltip: false,
+                          onTap: () => Navigator.pop(dialogContext),
+                          icon: CupertinoIcons.xmark,
+                          color: RoundtablePalette.muted,
+                          hoverColor: RoundtablePalette.inputFill,
+                        ),
+                      ],
                     ),
                     const Divider(height: 20),
                     DecoratedBox(
@@ -2383,15 +2485,79 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                       ),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 9),
-                        child: Text(
-                          '已展示 $occupied / $limit 席。需先生成圆桌形象，才可开启上桌展示。',
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w500,
-                            color: RoundtablePalette.selectedInk,
-                            height: 1.4,
-                          ),
+                            horizontal: 12, vertical: 8),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '已展示 $occupied / $limit 席。支持多位博主并行生成形象。',
+                                textHeightBehavior: const TextHeightBehavior(
+                                  applyHeightToFirstAscent: false,
+                                  applyHeightToLastDescent: false,
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: RoundtablePalette.selectedInk,
+                                  height: 1.2,
+                                ),
+                              ),
+                            ),
+                            if (canBatchGenerate) ...[
+                              const SizedBox(width: 8),
+                              TextButton(
+                                style: roundtableTextControlStyle.copyWith(
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  minimumSize: const WidgetStatePropertyAll(
+                                    Size(0, 30),
+                                  ),
+                                  padding: const WidgetStatePropertyAll(
+                                    EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
+                                  ),
+                                ),
+                                onPressed: () {
+                                  for (final candidate in parallelCandidates) {
+                                    final cid = candidate['id'] as String;
+                                    final assigned =
+                                        _firstAvailableSeatSlot(draft, cid);
+                                    if (assigned < 0) break;
+                                    _reservedSeatSlots[assigned] = cid;
+                                    _portraitJobChanges.value++;
+                                    unawaited(() async {
+                                      try {
+                                        final ok = await _generateSeatPortrait(
+                                          candidate,
+                                          assigned,
+                                          automatic: true,
+                                        );
+                                        if (ok) {
+                                          await assignSeatAndPersist(
+                                              assigned, cid);
+                                          if (dialogOpen && mounted) {
+                                            update(() {});
+                                          }
+                                        }
+                                      } finally {
+                                        if (_reservedSeatSlots[assigned] ==
+                                            cid) {
+                                          _reservedSeatSlots.remove(assigned);
+                                        }
+                                        if (mounted) {
+                                          _portraitJobChanges.value++;
+                                        }
+                                      }
+                                    }());
+                                  }
+                                },
+                                child: const Text('一键并行生成'),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                     ),
@@ -2406,8 +2572,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                           final id = creator['id'] as String;
                           final slot = draft.indexOf(id);
                           final hasAvatar = _hasSeatAvatar(creator);
-                          final targetSlot =
-                              slot >= 0 ? slot : draft.indexOf('');
+                          final targetSlot = _firstAvailableSeatSlot(draft, id);
                           final canGenerate = hasAvatar && targetSlot >= 0;
                           final portrait = canGenerate
                               ? _seatPortrait(creator, targetSlot)
@@ -2448,11 +2613,8 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                                 contentPadding: EdgeInsets.zero,
                                 leading: roundtableCreatorAvatar(creator, 30),
                                 title: Text('${creator['name']}'),
-                                subtitle: !hasAvatar
-                                    ? const Text('暂无公开头像')
-                                    : !hasPortrait && !generating
-                                        ? const Text('需先生成形象后再上桌')
-                                        : null,
+                                subtitle:
+                                    !hasAvatar ? const Text('暂无公开头像') : null,
                                 trailing: Wrap(
                                   alignment: WrapAlignment.end,
                                   crossAxisAlignment: WrapCrossAlignment.center,
@@ -2464,22 +2626,45 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
                                         onPressed: generating
                                             ? null
                                             : () async {
-                                                final ok =
-                                                    await _generateSeatPortrait(
-                                                  creator,
-                                                  targetSlot,
-                                                  onOpenModelConfig: () =>
-                                                      Navigator.pop(
-                                                          dialogContext),
-                                                );
-                                                if (ok &&
-                                                    slot == -1 &&
-                                                    draft[targetSlot].isEmpty) {
-                                                  update(() {
-                                                    draft[targetSlot] = id;
-                                                  });
-                                                  unawaited(
-                                                      persistSeats(draft));
+                                                final assigned = targetSlot;
+                                                final reserved = slot == -1;
+                                                if (reserved) {
+                                                  _reservedSeatSlots[assigned] =
+                                                      id;
+                                                  _portraitJobChanges.value++;
+                                                }
+                                                try {
+                                                  final ok =
+                                                      await _generateSeatPortrait(
+                                                    creator,
+                                                    assigned,
+                                                    onOpenModelConfig: () {
+                                                      if (dialogOpen) {
+                                                        Navigator.pop(
+                                                            dialogContext);
+                                                      }
+                                                    },
+                                                  );
+                                                  if (ok &&
+                                                      reserved &&
+                                                      draft[assigned].isEmpty) {
+                                                    await assignSeatAndPersist(
+                                                        assigned, id);
+                                                    if (dialogOpen && mounted) {
+                                                      update(() {});
+                                                    }
+                                                  }
+                                                } finally {
+                                                  if (reserved &&
+                                                      _reservedSeatSlots[
+                                                              assigned] ==
+                                                          id) {
+                                                    _reservedSeatSlots
+                                                        .remove(assigned);
+                                                  }
+                                                  if (mounted) {
+                                                    _portraitJobChanges.value++;
+                                                  }
                                                 }
                                               },
                                         child: Text(generating
@@ -2552,6 +2737,7 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
         ),
       ),
     );
+    dialogOpen = false;
   }
 
   Widget _creatorRail(
@@ -3932,6 +4118,46 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     );
   }
 
+  Future<CreatorStreamCompletion?> _resolveRoundtableModelStream(
+      String? selection, CancelToken cancel) async {
+    if (selection == null) return null;
+    final config = ref.read(modelServiceStoreProvider);
+    final configured = ref.read(modelProvidersProvider).value ?? [];
+    final choice = jsonDecode(selection) as List;
+    final provider = configured
+        .where((entry) => entry.id == choice[0] && entry.enabled)
+        .firstOrNull;
+    final model = provider?.models
+        .where((entry) =>
+            entry.modelId == choice[1] &&
+            entry.enabled &&
+            classifyModelId(entry.modelId) == ModelModality.text)
+        .firstOrNull;
+    if (provider == null || model == null) return null;
+    final protocol =
+        (await ref.read(modelCatalogProvider.future)).endpointTypeFor(provider);
+    final key = await config.getApiKey(provider.id);
+    if (key == null || key.trim().isEmpty) return null;
+    final client = ref.read(creatorRoundtableModelClientProvider);
+    return (instruction, data) async* {
+      try {
+        yield* client.completeStream(
+          provider: provider,
+          protocol: protocol,
+          model: model.modelId,
+          apiKey: key,
+          system: instruction,
+          messages: [
+            {'role': 'user', 'content': jsonEncode(data)}
+          ],
+          cancelToken: cancel,
+        );
+      } on LocalModelException catch (error) {
+        throw CreatorWorkflowException(error.message);
+      }
+    };
+  }
+
   LocalRow _creatorExpertIdentity(LocalRow profile) => {
         'name': profile['name'],
         'bio': profile['bio'],
@@ -4064,8 +4290,19 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
           acceptedMethods: (checkpoint['accepted_methods'] as List? ?? const [])
               .map((entry) => Map<String, Object>.from(entry as Map))
               .toList(),
-          onCheckpoint: (offset, batch, methods) => store
-              .checkpointCreatorExpertJob(activeJob, offset, batch, methods),
+          completedGroups: (checkpoint['completed_groups'] as List? ?? const [])
+              .whereType<num>()
+              .map((entry) => entry.toInt())
+              .toSet(),
+          isCancelled: () => cancel.isCancelled,
+          onCheckpointProgress: (offset, batch, methods, completedGroups) =>
+              store.checkpointCreatorExpertJob(
+                activeJob,
+                offset,
+                batch,
+                methods,
+                completedGroups: completedGroups,
+              ),
           onStage: reportDistill);
       if (cancel.isCancelled) throw const CreatorWorkflowException('专家生成已中断。');
       final previous = await store.latestCreatorExpert(id);
@@ -4919,6 +5156,44 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
     try {
       final (:activeRoot, :fallbackRoots) = await _mediaStorageDirectories();
       String? downloadFailure;
+      var transcribedSaved = 0;
+      var transcribedFailed = 0;
+      var transcribedProcessed = 0;
+      String? transcribeFailureReason;
+      final queuedTranscribeIds = <String>{};
+      var transcribeChain = Future<void>.value();
+
+      void reportTranscribeProgress(String message, {bool pipelined = false}) {
+        if (!mounted || cancel.isCancelled) return;
+        final text = pipelined && message.startsWith('正在转写第 ')
+            ? '正在转写第 ${transcribedProcessed + 1}/${queuedTranscribeIds.length} 个视频…'
+            : message;
+        mediaProgress(text);
+        onTranscribing?.call(text);
+      }
+
+      void enqueueTranscribe(String sourceWorkId) {
+        if (cancel.isCancelled || !queuedTranscribeIds.add(sourceWorkId)) {
+          return;
+        }
+        transcribeChain = transcribeChain.catchError((_) {}).then((_) async {
+          if (!mounted || cancel.isCancelled) return;
+          final part = await transcriber.transcribeArchivedWorks(
+            store: store,
+            creatorId: id,
+            workIds: {sourceWorkId},
+            root: activeRoot,
+            fallbackRoots: fallbackRoots,
+            progress: (message) =>
+                reportTranscribeProgress(message, pipelined: true),
+          );
+          transcribedProcessed++;
+          transcribedSaved += part.saved;
+          transcribedFailed += part.failed;
+          transcribeFailureReason ??= part.failureReason;
+        });
+      }
+
       final report = hasRemoteMedia
           ? await archiver.archive(
               store: store,
@@ -4926,10 +5201,10 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               works: works,
               root: activeRoot,
               fallbackRoots: fallbackRoots,
-              maxBytes: maxCreatorMediaBytes,
               onVideoFailure: (reason) => downloadFailure ??= reason,
               onWork: (current, total) =>
                   mediaProgress('正在处理第 $current / $total 条作品的媒体和字幕…'),
+              onVideoReady: enqueueTranscribe,
               interWorkDelay: ref.read(creatorDouyinMediaPauseProvider),
               cancel: cancel,
             )
@@ -4941,24 +5216,30 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
               images: 0,
               failedImages: 0,
             );
+      await transcribeChain;
       if (!mounted || cancel.isCancelled) return null;
-      final transcription = await transcriber.transcribeArchivedWorks(
-        store: store,
-        creatorId: id,
-        workIds: transcribeAllArchived
-            ? null
-            : {
-                for (final work in works)
-                  if (work['media_url'] is String) work['id'] as String,
-              },
-        root: activeRoot,
-        fallbackRoots: fallbackRoots,
-        progress: (message) {
-          if (mounted && !cancel.isCancelled) {
-            mediaProgress(message);
-            onTranscribing?.call(message);
-          }
-        },
+      if (transcribeAllArchived || !hasRemoteMedia) {
+        final remaining = await transcriber.transcribeArchivedWorks(
+          store: store,
+          creatorId: id,
+          workIds: transcribeAllArchived
+              ? null
+              : {
+                  for (final work in works)
+                    if (work['media_url'] is String) work['id'] as String,
+                },
+          root: activeRoot,
+          fallbackRoots: fallbackRoots,
+          progress: reportTranscribeProgress,
+        );
+        transcribedSaved += remaining.saved;
+        transcribedFailed += remaining.failed;
+        transcribeFailureReason ??= remaining.failureReason;
+      }
+      final transcription = (
+        saved: transcribedSaved,
+        failed: transcribedFailed,
+        failureReason: transcribeFailureReason,
       );
       if (!mounted || cancel.isCancelled) return null;
       final messages = [
@@ -5074,10 +5355,9 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       if (!_archivableMedia.extensions!.contains(extension)) {
         throw const FormatException('请选择 MP4、MOV 或 M4A 文件。');
       }
-      const maxBytes = maxCreatorMediaBytes;
       final length = await input.length();
-      if (length <= 0 || length > maxBytes) {
-        throw const FormatException('归档文件须大于 0 字节且不超过 256 MiB。');
+      if (length <= 0) {
+        throw const FormatException('归档文件须大于 0 字节。');
       }
       final name = '${LocalWorkspaceStore.uuid.v4()}.$extension';
       output = await _mediaFile(name, forWrite: true);
@@ -5087,9 +5367,6 @@ class _CreatorRoundtablePageState extends ConsumerState<CreatorRoundtablePage> {
       try {
         await writer.addStream(input.openRead().map((chunk) {
           written += chunk.length;
-          if (written > maxBytes) {
-            throw const FormatException('归档文件超过 256 MiB。');
-          }
           return chunk;
         }));
       } finally {

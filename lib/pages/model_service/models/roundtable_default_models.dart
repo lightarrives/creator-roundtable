@@ -199,3 +199,75 @@ ResolvedRoundtableModel? resolveRoundtablePortraitModel(
   }
   return null;
 }
+
+ResolvedRoundtableModel? defaultRoundtableTextChoice(
+  List<AiProviderConfig> providers, {
+  Set<String>? allowedCatalogIds,
+}) {
+  final choices = roundtableTextModelChoices(
+    providers,
+    allowedCatalogIds: allowedCatalogIds,
+  );
+  return choices.isEmpty ? null : choices.first;
+}
+
+ResolvedRoundtableModel? defaultRoundtablePortraitChoice(
+  List<AiProviderConfig> providers, {
+  ModelCatalog? catalog,
+  Set<String>? allowedCatalogIds,
+}) {
+  final choices = roundtablePortraitModelChoices(
+    providers,
+    catalog: catalog,
+    allowedCatalogIds: allowedCatalogIds,
+  );
+  if (choices.isEmpty) return null;
+  for (final preferred in const [
+    'gpt-image-2.6-flare',
+    'gpt-image-2.5-flare',
+    'gpt-image-2.5-sunburst',
+    'gpt-image-2.6-sunburst',
+    'gpt-image-2',
+  ]) {
+    for (final choice in choices) {
+      if (choice.model.modelId.toLowerCase() == preferred) return choice;
+    }
+  }
+  for (final choice in choices) {
+    if (choice.model.modelId.toLowerCase().contains('gpt-image')) return choice;
+  }
+  return choices.first;
+}
+
+ResolvedRoundtableModel? effectiveRoundtableTextModel(
+  String? selectionKey,
+  List<AiProviderConfig> providers, {
+  Set<String>? allowedCatalogIds,
+}) =>
+    resolveRoundtableTextModel(
+      selectionKey,
+      providers,
+      allowedCatalogIds: allowedCatalogIds,
+    ) ??
+    defaultRoundtableTextChoice(
+      providers,
+      allowedCatalogIds: allowedCatalogIds,
+    );
+
+ResolvedRoundtableModel? effectiveRoundtablePortraitModel(
+  String? selectionKey,
+  List<AiProviderConfig> providers, {
+  ModelCatalog? catalog,
+  Set<String>? allowedCatalogIds,
+}) =>
+    resolveRoundtablePortraitModel(
+      selectionKey,
+      providers,
+      catalog: catalog,
+      allowedCatalogIds: allowedCatalogIds,
+    ) ??
+    defaultRoundtablePortraitChoice(
+      providers,
+      catalog: catalog,
+      allowedCatalogIds: allowedCatalogIds,
+    );

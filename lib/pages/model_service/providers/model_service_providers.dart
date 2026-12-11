@@ -361,6 +361,7 @@ class ModelProvidersNotifier extends AsyncNotifier<List<AiProviderConfig>> {
             ));
           }
           await updateProvider(current.copyWith(enabled: true, models: merged));
+          await _ensureRoundtableDefaults(catalog);
           continue;
         }
 
@@ -380,11 +381,20 @@ class ModelProvidersNotifier extends AsyncNotifier<List<AiProviderConfig>> {
         }
         if (merged.isNotEmpty) {
           await updateProvider(current.copyWith(enabled: true, models: merged));
+          await _ensureRoundtableDefaults(catalog);
           continue;
         }
         BotToast.showText(text: '密钥已保存，服务商已启用；未发现可用模型，请获取模型列表或手动添加');
       }
     }
+  }
+
+  Future<void> _ensureRoundtableDefaults(ModelCatalog catalog) async {
+    if (!ref.mounted) return;
+    final providers = state.value ?? const <AiProviderConfig>[];
+    await ref
+        .read(roundtableDefaultModelsProvider.notifier)
+        .ensureDefaultsIfUnset(providers, catalog: catalog);
   }
 
   Future<String?> readApiKey(String providerId) {
@@ -448,6 +458,42 @@ class RoundtableDefaultModelsNotifier
           ? current.copyWith(clearPortraitModel: true)
           : current.copyWith(portraitModel: normalized),
     );
+  }
+
+  Future<void> ensureDefaultsIfUnset(
+    List<AiProviderConfig> providers, {
+    ModelCatalog? catalog,
+  }) async {
+    final current = state.value ?? await future;
+    final allowed = kRoundtableAllowedCatalogIds.toSet();
+    final currentDistill = resolveRoundtableTextModel(
+      current.distillModel,
+      providers,
+      allowedCatalogIds: allowed,
+    );
+    final currentPortrait = resolveRoundtablePortraitModel(
+      current.portraitModel,
+      providers,
+      catalog: catalog,
+      allowedCatalogIds: allowed,
+    );
+    final nextDistill = currentDistill?.selectionKey ??
+        defaultRoundtableTextChoice(
+          providers,
+          allowedCatalogIds: allowed,
+        )?.selectionKey;
+    final nextPortrait = currentPortrait?.selectionKey ??
+        defaultRoundtablePortraitChoice(
+          providers,
+          catalog: catalog,
+          allowedCatalogIds: allowed,
+        )?.selectionKey;
+    final next = RoundtableDefaultModels(
+      distillModel: nextDistill ?? current.distillModel,
+      portraitModel: nextPortrait ?? current.portraitModel,
+    );
+    if (next == current) return;
+    await _save(next);
   }
 
   Future<void> clearIfMatches(String selection) async {

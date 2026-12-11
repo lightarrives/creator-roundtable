@@ -298,12 +298,16 @@ void main() {
     expect(find.text('博主蒸馏模型'), findsOneWidget);
     expect(find.text('生成圆桌形象模型'), findsOneWidget);
 
-    // 选择蒸馏模型 -> DeepSeek Reasoner（图片模型 gpt-image-1 不应出现在文本下拉中）
+    // 默认模型面板已自动填充当前生效的蒸馏与形象模型，让用户清楚正在使用哪个模型
+    expect(find.text('GPT-4o'), findsOneWidget);
+    expect(find.text('GPT Image 1'), findsOneWidget);
+
+    // 选择蒸馏模型 -> DeepSeek Reasoner（图片模型 gpt-image-1 不应出现在文本下拉中，页面上仍只有下方形象卡的 1 处）
     await tester
         .tap(find.byKey(const ValueKey('roundtable-default-trigger-distill')));
     await tester.pumpAndSettle();
     expect(find.text('DeepSeek Reasoner'), findsOneWidget);
-    expect(find.text('GPT Image 1'), findsNothing);
+    expect(find.text('GPT Image 1'), findsOneWidget);
     await tester.tap(find.text('DeepSeek Reasoner'));
     await tester.pumpAndSettle();
 
@@ -316,9 +320,9 @@ void main() {
     await tester
         .tap(find.byKey(const ValueKey('roundtable-default-trigger-portrait')));
     await tester.pumpAndSettle();
-    expect(find.text('GPT Image 1'), findsOneWidget);
+    expect(find.text('GPT Image 1'), findsNWidgets(2));
     expect(find.text('GPT-4o'), findsNothing);
-    await tester.tap(find.text('GPT Image 1'));
+    await tester.tap(find.text('GPT Image 1').last);
     await tester.pumpAndSettle();
 
     expect(
@@ -609,5 +613,14 @@ void main() {
       ['gpt-5.6-sol', 'gpt-image-1.5', 'gpt-image-2'],
     );
     expect(updated.models.every((m) => m.enabled), isTrue);
+    final defaults = await container.read(roundtableDefaultModelsProvider.future);
+    expect(
+      defaults.distillModel,
+      encodeRoundtableModelRef('bb-1', 'gpt-5.6-sol'),
+    );
+    expect(
+      defaults.portraitModel,
+      encodeRoundtableModelRef('bb-1', 'gpt-image-2'),
+    );
   });
 }

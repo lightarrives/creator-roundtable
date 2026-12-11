@@ -123,12 +123,12 @@ class _RoundtableDefaultModelsPanelState
       catalog: catalog,
       allowedCatalogIds: widget.allowedCatalogIds,
     );
-    final resolvedDistill = resolveRoundtableTextModel(
+    final resolvedDistill = effectiveRoundtableTextModel(
       defaults.distillModel,
       providers,
       allowedCatalogIds: widget.allowedCatalogIds,
     );
-    final resolvedPortrait = resolveRoundtablePortraitModel(
+    final resolvedPortrait = effectiveRoundtablePortraitModel(
       defaults.portraitModel,
       providers,
       catalog: catalog,

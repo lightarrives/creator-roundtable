@@ -4,8 +4,7 @@ import 'dart:io';
 
 import '../../local_workspace/services/local_workspace_store.dart';
 import 'creator_expert_workflow.dart';
-import 'creator_remote_media.dart'
-    show creatorArchivedMediaName, maxCreatorMediaBytes;
+import 'creator_remote_media.dart' show creatorArchivedMediaName;
 import 'creator_subtitles.dart';
 import 'creator_transcription_runtime.dart';
 
@@ -115,9 +114,6 @@ class CreatorMediaTranscriber {
     required String media,
     required void Function(String) progress,
   }) async {
-    if (await File(media).length() > maxCreatorMediaBytes) {
-      throw const CreatorWorkflowException('本地媒体不能超过 256 MB。');
-    }
     final ffmpeg = await _runtime.ffmpeg(progress);
     final directory =
         await Directory.systemTemp.createTemp('creator-transcription-');

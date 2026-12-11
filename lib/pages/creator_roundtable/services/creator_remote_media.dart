@@ -21,7 +21,6 @@ typedef CreatorMediaReport = ({
 });
 
 const maxCreatorImageBytes = 10 * 1024 * 1024;
-const maxCreatorMediaBytes = 256 * 1024 * 1024;
 
 String? creatorArchivedImageName(Map metadata, int index, String source) {
   final files = metadata['local_images'];
@@ -66,20 +65,19 @@ class CreatorRemoteMedia {
       uri.userInfo.isEmpty &&
       uri.port == 443 &&
       !uri.hasFragment &&
-      (uri.host == 'v5-dy-ov-experiment.zjcdn.com' ||
-          [
-            'douyinvod.com',
-            'douyinvod.net',
-            'douyin.com',
-            'douyinstatic.com',
-            'amemv.com',
-            'bytecdn.cn',
-            'snssdk.com',
-            'douyinpic.com',
-            'douyincdn.com',
-            'byteimg.com'
-          ].any(
-              (domain) => uri.host == domain || uri.host.endsWith('.$domain')));
+      const [
+        'douyinvod.com',
+        'douyinvod.net',
+        'douyin.com',
+        'douyinstatic.com',
+        'amemv.com',
+        'bytecdn.cn',
+        'snssdk.com',
+        'douyinpic.com',
+        'douyincdn.com',
+        'byteimg.com',
+        'zjcdn.com',
+      ].any((domain) => uri.host == domain || uri.host.endsWith('.$domain'));
 
   Future<CreatorMediaReport> archive({
     required LocalWorkspaceStore store,
@@ -87,10 +85,11 @@ class CreatorRemoteMedia {
     required List<Map<String, dynamic>> works,
     required Directory root,
     List<Directory> fallbackRoots = const [],
-    required int maxBytes,
+    int? maxBytes,
     required CancelToken cancel,
     void Function(String)? onVideoFailure,
     void Function(int current, int total)? onWork,
+    void Function(String sourceWorkId)? onVideoReady,
     Duration Function()? interWorkDelay,
   }) async {
     final inputs = {for (final work in works) work['id']: work};
@@ -222,6 +221,7 @@ class CreatorRemoteMedia {
       }
       final existing = creatorArchivedMediaName(metadata);
       if (existing != null && await existsInAnyRoot('media', existing)) {
+        onVideoReady?.call(work['source_work_id'] as String);
         continue;
       }
       final url = input['media_url'];
@@ -250,7 +250,10 @@ class CreatorRemoteMedia {
           digest: digest,
           replaceMissingFile: existing,
         );
-        if (saved) archived++;
+        if (saved) {
+          archived++;
+          onVideoReady?.call(work['source_work_id'] as String);
+        }
       } on DioException catch (error) {
         debugPrint(
             '[creator-roundtable] archive transport: ${error.type.name}');
@@ -322,7 +325,7 @@ class CreatorRemoteMedia {
     return (bytes: bytes, extension: extension);
   }
 
-  Future<T> _read<T>(Uri uri, int maxBytes, CancelToken cancel,
+  Future<T> _read<T>(Uri uri, int? maxBytes, CancelToken cancel,
       Future<T> Function(Stream<List<int>>) consume) async {
     for (var hop = 0; hop <= 3; hop++) {
       if (!_allowed(uri)) {
@@ -342,7 +345,8 @@ class CreatorRemoteMedia {
       }
       final length = int.tryParse(
           response.headers.value(HttpHeaders.contentLengthHeader) ?? '');
-      if (status != 200 || (length != null && length > maxBytes)) {
+      if (status != 200 ||
+          (maxBytes != null && length != null && length > maxBytes)) {
         await stream.listen((_) {}).cancel();
         throw FormatException(
             '媒体不可用或超出归档大小 (HTTP $status, ${length ?? 'unknown'} bytes)');
@@ -353,11 +357,13 @@ class CreatorRemoteMedia {
   }
 
   Stream<List<int>> _bounded(
-      Stream<List<int>> input, int maxBytes, int? length) async* {
+      Stream<List<int>> input, int? maxBytes, int? length) async* {
     var written = 0;
     await for (final chunk in input) {
       written += chunk.length;
-      if (written > maxBytes) throw const FormatException('媒体超出归档大小');
+      if (maxBytes != null && written > maxBytes) {
+        throw const FormatException('媒体超出归档大小');
+      }
       yield chunk;
     }
     if (length != null && written != length) {

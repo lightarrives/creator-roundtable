@@ -86,12 +86,12 @@ class ModelServicePage extends ConsumerWidget {
       final mediaStorageCustom = mediaStorage?.isCustom ?? false;
       final allowedSet = kRoundtableAllowedCatalogIds.toSet();
       final enabledCount = rows.where((row) => row.enabled).length;
-      final distillResolved = resolveRoundtableTextModel(
+      final distillResolved = effectiveRoundtableTextModel(
         defaults.distillModel,
         providers,
         allowedCatalogIds: allowedSet,
       );
-      final portraitResolved = resolveRoundtablePortraitModel(
+      final portraitResolved = effectiveRoundtablePortraitModel(
         defaults.portraitModel,
         providers,
         catalog: catalog,

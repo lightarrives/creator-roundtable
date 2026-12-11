@@ -181,4 +181,67 @@ void main() {
     expect((await archive()).images, 1);
     expect((await work())['source_version'], row['source_version']);
   });
+
+  test('视频归档成功后立即触发 onVideoReady，重复同步命中本地缓存也会触发', () async {
+    final store = await LocalWorkspaceStore.open(
+        factory: databaseFactoryFfi, path: inMemoryDatabasePath);
+    addTearDown(store.db.close);
+    final root =
+        await Directory.systemTemp.createTemp('roundtable-ready-test-');
+    addTearDown(() => root.delete(recursive: true));
+    final adapter = _MediaAdapter();
+    final media = CreatorRemoteMedia(adapter: adapter);
+    addTearDown(media.close);
+    final works = [
+      {
+        'id': '1234567890123456781',
+        'title': '视频1',
+        'media_url': 'https://v26.douyinvod.com/ok',
+      },
+      {
+        'id': '1234567890123456782',
+        'title': '视频2',
+        'media_url': 'https://v26.douyinvod.com/ok',
+      },
+    ];
+    final archived = await store.importCreatorWorks({'id': 'test'}, works);
+    final events = <String>[];
+    final firstReport = await media.archive(
+      store: store,
+      creatorId: archived.creatorId,
+      works: works,
+      root: root,
+      maxBytes: 64,
+      cancel: CancelToken(),
+      onWork: (current, _) => events.add('work:$current'),
+      onVideoReady: (sourceWorkId) => events.add('ready:$sourceWorkId'),
+    );
+    expect(firstReport.archived, 2);
+    // 第一条视频下载完后应立刻触发 ready，而不是等第二条下载完才触发
+    expect(events, hasLength(4));
+    expect(events[0], 'work:1');
+    expect(events[1], startsWith('ready:'));
+    expect(events[2], 'work:2');
+    expect(events[3], startsWith('ready:'));
+    expect(
+      {events[1], events[3]},
+      {'ready:1234567890123456781', 'ready:1234567890123456782'},
+    );
+
+    final cachedReady = <String>[];
+    final secondReport = await media.archive(
+      store: store,
+      creatorId: archived.creatorId,
+      works: works,
+      root: root,
+      maxBytes: 64,
+      cancel: CancelToken(),
+      onVideoReady: cachedReady.add,
+    );
+    expect(secondReport.archived, 0);
+    expect(
+      cachedReady.toSet(),
+      {'1234567890123456781', '1234567890123456782'},
+    );
+  });
 }

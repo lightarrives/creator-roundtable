@@ -508,17 +508,34 @@ class _ProviderDetailPanelState extends ConsumerState<ProviderDetailPanel> {
       }
     }
 
+    final allProviders =
+        ref.watch(modelProvidersProvider).value ?? const <AiProviderConfig>[];
+    final catalog = ref.watch(modelCatalogProvider).value;
+    final allowedSet = kRoundtableAllowedCatalogIds.toSet();
+    final effectiveDistillKey = widget.roundtableMode
+        ? effectiveRoundtableTextModel(
+            defaults?.distillModel,
+            allProviders,
+            allowedCatalogIds: allowedSet,
+          )?.selectionKey
+        : null;
+    final effectivePortraitKey = widget.roundtableMode
+        ? effectiveRoundtablePortraitModel(
+            defaults?.portraitModel,
+            allProviders,
+            catalog: catalog,
+            allowedCatalogIds: allowedSet,
+          )?.selectionKey
+        : null;
+
     List<String> roleBadgesFor(AiModelConfig model) {
-      if (!widget.roundtableMode ||
-          defaults == null ||
-          !provider.enabled ||
-          provider.id.isEmpty) {
+      if (!widget.roundtableMode || !provider.enabled || provider.id.isEmpty) {
         return const <String>[];
       }
       final refKey = encodeRoundtableModelRef(provider.id, model.modelId);
       return <String>[
-        if (defaults.distillModel == refKey) '默认蒸馏',
-        if (defaults.portraitModel == refKey) '默认形象',
+        if (effectiveDistillKey == refKey) '默认蒸馏',
+        if (effectivePortraitKey == refKey) '默认形象',
       ];
     }
 

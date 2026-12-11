@@ -1002,8 +1002,9 @@ class LocalWorkspaceStore {
     String id,
     int offset,
     int batch,
-    List<Map<String, Object>> methods,
-  ) async {
+    List<Map<String, Object>> methods, {
+    List<int>? completedGroups,
+  }) async {
     final changed = await db.update(
         'creator_jobs',
         {
@@ -1011,6 +1012,7 @@ class LocalWorkspaceStore {
             'evidence_offset': offset,
             'batch': batch,
             'accepted_methods': methods,
+            if (completedGroups != null) 'completed_groups': completedGroups,
           }),
           'updated': DateTime.now().millisecondsSinceEpoch,
         },

@@ -1220,12 +1220,273 @@ void main() {
           return '{"supported":[0]}';
         },
         onStage: stages.add,
+        concurrency: 1,
       );
       expect(result, hasLength(1));
       expect(stages, [
         '正在蒸馏第 1/1 个作品：提炼核心方法…',
         '正在蒸馏第 1/1 个作品：重试提炼（第 2/3 次）…',
         '正在蒸馏第 1/1 个作品：核对 1 条候选方法…',
+      ]);
+    });
+
+    test('buildCreatorMethods runs worker pool concurrently and reports completed count',
+        () async {
+      final evidence = [
+        for (var i = 1; i <= 10; i++)
+          {'id': 'e$i', 'work_id': 'w$i', 'title': '作品$i', 'text': '核心方法$i'},
+      ];
+      final stages = <String>[];
+      var inFlight = 0;
+      var maxInFlight = 0;
+      final checkpoints = <List<int>>[];
+
+      final result = await buildCreatorMethods(
+        evidence,
+        (_, input) async {
+          if (input is List) {
+            inFlight++;
+            if (inFlight > maxInFlight) maxInFlight = inFlight;
+            await Future<void>.delayed(const Duration(milliseconds: 15));
+            inFlight--;
+            final entry = input.first as Map<String, Object>;
+            final id = entry['id'] as String;
+            return jsonEncode({
+              'methods': [
+                {
+                  'problem': '方法-$id',
+                  'applies_when': '通用场景',
+                  'limits': '无',
+                  'steps': [
+                    {
+                      'action': '执行-$id',
+                      'evidence_ids': [id],
+                    },
+                  ],
+                },
+              ],
+            });
+          }
+          return '{"supported":[0]}';
+        },
+        concurrency: 6,
+        onStage: stages.add,
+        onCheckpointProgress: (_, __, ___, completedGroups) async {
+          checkpoints.add(List<int>.from(completedGroups));
+        },
+      );
+
+      expect(result, hasLength(10));
+      expect(maxInFlight, greaterThan(1));
+      expect(maxInFlight, lessThanOrEqualTo(6));
+      expect(stages.first, '正在蒸馏：已完成 0/10 个');
+      expect(stages.last, '正在蒸馏：已完成 10/10 个');
+      expect(checkpoints.last, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    });
+
+    test('buildCreatorMethods resumes from non-contiguous completedGroups',
+        () async {
+      final evidence = [
+        for (var i = 1; i <= 4; i++)
+          {'id': 'e$i', 'work_id': 'w$i', 'title': '作品$i', 'text': '核心方法$i'},
+      ];
+      final processedIds = <String>[];
+      final stages = <String>[];
+
+      final result = await buildCreatorMethods(
+        evidence,
+        (_, input) async {
+          if (input is List) {
+            final id = (input.first as Map<String, Object>)['id'] as String;
+            processedIds.add(id);
+            return jsonEncode({
+              'methods': [
+                {
+                  'problem': '方法-$id',
+                  'applies_when': '通用场景',
+                  'limits': '无',
+                  'steps': [
+                    {
+                      'action': '执行-$id',
+                      'evidence_ids': [id],
+                    },
+                  ],
+                },
+              ],
+            });
+          }
+          return '{"supported":[0]}';
+        },
+        completedGroups: const {0, 2},
+        acceptedMethods: [
+          {
+            'id': 'existing-0',
+            'problem': '方法-e1',
+            'applies_when': '通用场景',
+            'limits': '无',
+            'steps': [
+              {
+                'action': '执行-e1',
+                'evidence_ids': ['e1'],
+              },
+            ],
+          },
+          {
+            'id': 'existing-2',
+            'problem': '方法-e3',
+            'applies_when': '通用场景',
+            'limits': '无',
+            'steps': [
+              {
+                'action': '执行-e3',
+                'evidence_ids': ['e3'],
+              },
+            ],
+          },
+        ],
+        onStage: stages.add,
+      );
+
+      expect(processedIds.toSet(), {'e2', 'e4'});
+      expect(result, hasLength(4));
+      expect(stages.first, '正在蒸馏：已完成 2/4 个');
+      expect(stages.last, '正在蒸馏：已完成 4/4 个');
+    });
+
+    test('buildCreatorMethods aborts remaining queue on fatal worker error',
+        () async {
+      final evidence = [
+        for (var i = 1; i <= 12; i++)
+          {'id': 'e$i', 'work_id': 'w$i', 'title': '作品$i', 'text': '核心方法$i'},
+      ];
+      final started = <String>[];
+
+      await expectLater(
+        buildCreatorMethods(
+          evidence,
+          (_, input) async {
+            if (input is List) {
+              final id = (input.first as Map<String, Object>)['id'] as String;
+              started.add(id);
+              if (id == 'e1') {
+                throw StateError('api key invalid');
+              }
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+              return '{"methods":[]}';
+            }
+            return '{"supported":[]}';
+          },
+          concurrency: 3,
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      // Only the initial batch of workers (up to concurrency=3) should have started.
+      expect(started.length, lessThanOrEqualTo(3));
+    });
+
+    test('extractStreamingPointsPreview incrementally decodes partial JSON text',
+        () {
+      expect(extractStreamingPointsPreview('{"points":[{"te'), '');
+      expect(
+        extractStreamingPointsPreview(
+          r'{"points":[{"text":"第一条建议\n分点',
+        ),
+        '第一条建议\n分点',
+      );
+      expect(
+        extractStreamingPointsPreview(
+          r'{"points":[{"text":"第一条\"重点\"","evidence_ids":["e1"]},{"text":"第二条',
+        ),
+        '第一条"重点"\n\n第二条',
+      );
+    });
+
+    test('answerCreatorRoundtable emits streaming deltas before finalizing citations',
+        () async {
+      final expert = <String, Object?>{
+        'id': 'c1',
+        'name': '测试博主',
+        'version': 1,
+        'evidence': jsonEncode([
+          {'id': 'e1', 'text': '先做小步验证再放大投入'},
+        ]),
+        'content': jsonEncode({'methods': const []}),
+      };
+      final started = <String>[];
+      final deltas = <String>[];
+      final done = <Map<String, Object>>[];
+
+      final replies = await answerCreatorRoundtable(
+        question: '怎么验证想法',
+        experts: [expert],
+        complete: (_, __) async => throw StateError('should use stream'),
+        completeStream: (_, __) async* {
+          yield '{"points":[{"text":"先做';
+          yield '小步验证","evidence_ids":["e1"]}]}';
+        },
+        onReplyStart: (meta) => started.add(meta['name'] as String),
+        onReplyDelta: (_, preview) => deltas.add(preview),
+        onReplyDone: done.add,
+      );
+
+      expect(started, ['测试博主']);
+      expect(deltas, ['先做', '先做小步验证']);
+      expect(done, hasLength(1));
+      expect(replies.single['text'], '先做小步验证 [1]');
+    });
+
+    test('answerCreatorRoundtable streams multiple experts in parallel before summary',
+        () async {
+      final expertA = <String, Object?>{
+        'id': 'c1',
+        'name': '博主A',
+        'version': 1,
+        'evidence': jsonEncode([
+          {'id': 'e1', 'text': 'A的证据内容'},
+        ]),
+        'content': jsonEncode({'methods': const []}),
+      };
+      final expertB = <String, Object?>{
+        'id': 'c2',
+        'name': '博主B',
+        'version': 1,
+        'evidence': jsonEncode([
+          {'id': 'e2', 'text': 'B的证据内容'},
+        ]),
+        'content': jsonEncode({'methods': const []}),
+      };
+      var inFlight = 0;
+      var maxInFlight = 0;
+      final started = <String>[];
+
+      final replies = await answerCreatorRoundtable(
+        question: '两位怎么看',
+        experts: [expertA, expertB],
+        complete: (_, __) async => throw StateError('should use stream'),
+        completeStream: (_, data) async* {
+          final map = data as Map<String, Object?>;
+          if (map.containsKey('answers')) {
+            yield '{"points":[{"text":"综合两位观点","evidence_ids":["e1","e2"]}]}';
+            return;
+          }
+          inFlight++;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          inFlight--;
+          final evidence = map['evidence'] as List;
+          final id = (evidence.first as Map)['id'] as String;
+          yield '{"points":[{"text":"回答-$id","evidence_ids":["$id"]}]}';
+        },
+        onReplyStart: (meta) => started.add(meta['name'] as String),
+      );
+
+      expect(maxInFlight, 2);
+      expect(started, ['博主A', '博主B', '系统综合']);
+      expect(replies.map((r) => (r['expert'] as Map)['name']).toList(), [
+        '博主A',
+        '博主B',
+        '系统综合',
       ]);
     });
 
