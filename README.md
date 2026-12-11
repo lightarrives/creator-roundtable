@@ -103,6 +103,15 @@ FLUTTER_XCODE_ARCHS=arm64 FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES ./scripts/build_mac
 flutter build windows --release
 ```
 
+### 由 Agent 打包 macOS Apple 芯片公证版
+
+1. **确认版本。** 核对当前提交、`pubspec.yaml` 的 `version`、上一份已交付安装包的版本。按用户指定的版本打包。发布新代码时，沿用版本规则并递增构建号。同一份应用仅重新压缩 DMG 时，沿用原构建号。
+2. **构建 Release。** 在 Apple 芯片 Mac 上用上面的 Apple Silicon 命令构建。读取 `build/macos/Build/Products/Release/博主圆桌.app/Contents/Info.plist` 的 `CFBundleShortVersionString` 和 `CFBundleVersion`，与源码版本核对。用 `lipo -archs` 确认主程序为 `arm64`。
+3. **签名应用。** 将应用复制到本次打包专用的临时目录，用本项目团队的 **Developer ID Application** 证书，从内层到外层签名嵌套框架和应用。签名启用 Hardened Runtime 和安全时间戳，主应用使用 `macos/Runner/Release.entitlements`，展开其中的 Bundle ID。完成后运行 `codesign --verify --deep --strict`。
+4. **生成 LZMA DMG。** 临时目录只放已签名的 `博主圆桌.app` 和指向 `/Applications` 的快捷链接。新建镜像时用 `hdiutil create` 的 `-format ULMO`。已有同一构建的有效签名包时，可用 `hdiutil convert -format ULMO` 输出新镜像。文件名用 `CreatorRoundtable-<版本>-<构建号>-macOS-arm64-LZMA.dmg`。生成后用 Developer ID 对 DMG 签名并加安全时间戳。
+5. **提交 Apple 公证。** 使用打包机已配置的团队公证凭据。用钥匙串配置时，调用 `xcrun notarytool submit`，指定 `--keychain-profile`，并加 `--no-s3-acceleration --wait --timeout 60m`。凭据通过打包机的安全渠道配置，日志只记录提交 ID 和状态。Apple 状态为 `Accepted` 后，用 `xcrun stapler staple` 嵌入票据。若提交仍在处理，沿用提交 ID 查询。若被拒，用 `xcrun notarytool log` 读取诊断。
+6. **验收并交付。** 用 `xcrun stapler validate` 检查票据，用 `spctl --assess --type open --context context:primary-signature` 检查 DMG。将成品只读挂载，再核对包内版本、架构，用 `codesign --verify --deep --strict` 和 `spctl --assess --type execute` 检查应用。仅重新压缩已有包时，逐文件比对两个镜像中应用的 SHA-256。交付时报告实际文件路径、大小、版本和公证结果，保留用户已有的安装包。
+
 ## 项目结构
 
 ```text
